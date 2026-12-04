@@ -42,29 +42,65 @@ impl eframe::App for App {
         // Buttons float on a higher layer, so they draw and take input above the full-window 3D view.
         egui::Area::new("buttons".into()).fixed_pos(egui::pos2(8.0, 8.0)).show(ui.ctx(), |ui| {
             ui.horizontal(|ui| {
-                if ui.button(if self.ortho { "Orthographic" } else { "Perspective" }).clicked() {
-                    self.ortho = !self.ortho;
+                let size = egui::Vec2::splat(ui.spacing().interact_size.y);
+                // Reset: three lines through the center, 60° apart.
+                let response = ui.add(egui::Button::new("").min_size(size)).on_hover_text("Reset view");
+                let (c, len) = (response.rect.center(), response.rect.shrink(5.0).height() / 2.0);
+                let stroke = ui.style().interact(&response).fg_stroke;
+                for k in 0..3 {
+                    let d = egui::Vec2::angled(std::f32::consts::FRAC_PI_2 + k as f32 * std::f32::consts::FRAC_PI_3) * len;
+                    ui.painter().line_segment([c - d, c + d], stroke);
                 }
-                for i in 0..3 {
-                    let sign = if self.plus[i] { 1.0 } else { -1.0 };
-                    if ui.button(format!("{}{}", if self.plus[i] { "+" } else { "-" }, ["X", "Y", "Z"][i])).clicked() {
-                        // Camera sits on the chosen axis looking at the target; Z is up except for Z views, where Y is up.
-                        let back = Vec3::AXES[i] * sign;
-                        let up = if i == 2 { Vec3::Y } else { Vec3::Z };
-                        self.rot = Quat::from_mat3(&Mat3::from_cols(up.cross(back), up, back));
-                        self.ortho = true;
-                        self.plus[i] = !self.plus[i];
-                    }
-                }
-                ui.checkbox(&mut self.lit, "Light");
-                ui.add(egui::Slider::new(&mut self.lightness, 0.0..=1.0).text("Lightness"));
-                ui.add(egui::Slider::new(&mut self.chroma, 0.0..=0.37).text("Chroma"));
-                ui.add(egui::DragValue::new(&mut self.transparency).range(0.0..=1.0).speed(0.01).prefix("Transparency "));
-                ui.add(egui::DragValue::new(&mut self.peels).range(1..=64).prefix("Peels "));
-                if ui.button("Reset").clicked() {
+                if response.clicked() {
                     (self.rot, self.target, self.dist) = default_camera(self.center, self.radius);
                     self.ortho = false;
                 }
+
+                // Each axis button shows the view it last set (+ first) and is highlighted while the camera
+                // still has exactly that orientation; clicking it again switches to the opposite side.
+                for i in 0..3 {
+                    let matches = self.rot.dot(axis_view(i, self.plus[i])).abs() > 0.99999;
+                    let label = format!("{}{}", if self.plus[i] { "+" } else { "-" }, ["X", "Y", "Z"][i]);
+                    if ui.add(egui::Button::new(label).selected(matches)).clicked() {
+                        if matches {
+                            self.plus[i] = !self.plus[i];
+                        }
+                        self.rot = axis_view(i, self.plus[i]);
+                        self.ortho = true;
+                    }
+                }
+
+                // Projection toggle shows the current mode as a hash symbol: flat for orthographic, and for
+                // perspective narrowed towards the top like a grid on the floor seen at an angle.
+                let response = ui.add(egui::Button::new("").min_size(size)).on_hover_text(if self.ortho { "Orthographic" } else { "Perspective" });
+                if response.clicked() {
+                    self.ortho = !self.ortho;
+                }
+                let r = response.rect.shrink(5.0);
+                let stroke = ui.style().interact(&response).fg_stroke;
+                let top_scale = if self.ortho { 1.0 } else { 0.5 };
+                // u, v in 0..=1 across the hash; v = 0 is the top. Rows narrow linearly from bottom to top.
+                let at = |u: f32, v: f32| {
+                    let scale = top_scale + (1.0 - top_scale) * v;
+                    egui::pos2(r.center().x + (u - 0.5) * r.width() * scale, r.top() + v * r.height())
+                };
+                for t in [1.0 / 3.0, 2.0 / 3.0] {
+                    ui.painter().line_segment([at(t, 0.0), at(t, 1.0)], stroke);
+                    ui.painter().line_segment([at(0.0, t), at(1.0, t)], stroke);
+                }
+
+                let settings = egui::Id::new("settings");
+                let response = ui.add(egui::Button::new("⚙").selected(egui::Popup::is_id_open(ui.ctx(), settings)));
+                egui::Popup::from_toggle_button_response(&response)
+                    .id(settings)
+                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                    .show(|ui| {
+                        ui.checkbox(&mut self.lit, "Light");
+                        ui.add(egui::Slider::new(&mut self.lightness, 0.0..=1.0).text("Lightness"));
+                        ui.add(egui::Slider::new(&mut self.chroma, 0.0..=0.37).text("Chroma"));
+                        ui.add(egui::Slider::new(&mut self.transparency, 0.0..=1.0).text("Transparency"));
+                        ui.add(egui::Slider::new(&mut self.peels, 1..=64).text("Peels"));
+                    });
             });
         });
         {
@@ -172,7 +208,7 @@ impl eframe::App for App {
                     if clip.w > 0.0 {
                         let pos = rect.center() + egui::vec2(clip.x / clip.w * rect.width(), -clip.y / clip.w * rect.height()) / 2.0;
                         ui.painter().circle_filled(pos, 4.0, color);
-                        ui.painter().text(pos + egui::vec2(6.0, -4.0), egui::Align2::LEFT_BOTTOM, format!("{v:.2}"), egui::FontId::proportional(14.0), color);
+                        ui.painter().text(pos + egui::vec2(6.0, -4.0), egui::Align2::LEFT_BOTTOM, format!("{v:.2}"), egui::FontId::monospace(14.0), color);
                     }
                 }
             }
@@ -182,6 +218,13 @@ impl eframe::App for App {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         [0.0, 0.0, 0.0, 1.0]
     }
+}
+
+// Camera sits on axis i (positive or negative side) looking at the target; Z is up except for Z views, where Y is up.
+fn axis_view(i: usize, plus: bool) -> Quat {
+    let back = Vec3::AXES[i] * if plus { 1.0 } else { -1.0 };
+    let up = if i == 2 { Vec3::Y } else { Vec3::Z };
+    Quat::from_mat3(&Mat3::from_cols(up.cross(back), up, back))
 }
 
 fn default_camera(center: Vec3, radius: f32) -> (Quat, Vec3, f32) {
@@ -232,6 +275,8 @@ fn main() {
         "3MF viewer",
         eframe::NativeOptions::default(),
         Box::new(move |cc| unsafe {
+            // Monospaced text everywhere in the UI.
+            cc.egui_ctx.all_styles_mut(|s| s.override_text_style = Some(egui::TextStyle::Monospace));
             let gl = cc.gl.as_ref().unwrap();
             let compile = |vertex: &str, fragment: &str| {
                 let program = gl.create_program().unwrap();
