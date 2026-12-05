@@ -1,9 +1,38 @@
 use eframe::{egui, egui_glow, glow, glow::HasContext};
-use palette::{IntoColor, Oklab, Oklch};
+use palette::{IntoColor, Oklab, Oklch, Srgb};
 use glam::{Mat3, Quat, Vec3, camera::rh::{proj::opengl, view::look_at_mat4}};
 use std::io::Read;
 
 const FOV: f32 = 0.5; // vertical field of view in radians; ortho uses the same visible height at the target
+const ANIM_SECS: f64 = 0.4; // duration of button-triggered camera transitions
+// Highlight of the Reset and display-settings buttons: neutral gray at the axis colors' OKLCH lightness 0.6.
+const HIGHLIGHT_GRAY: egui::Color32 = egui::Color32::from_gray(128);
+
+// What the view buttons set and compare: orientation (maps camera space, x right / y up / z back, to world),
+// target relative to the model center, and projection. Zoom is separate (App::dist) and never part of a view.
+#[derive(Clone, Copy, PartialEq)]
+struct View {
+    rot: Quat,
+    offset: Vec3,
+    ortho: bool,
+}
+
+impl View {
+    // Slerp the rotation and lerp the offset; projection is animated separately (App::ortho_mix).
+    fn lerp(self, to: View, t: f32) -> View {
+        View { rot: self.rot.slerp(to.rot, t), offset: self.offset.lerp(to.offset, t), ortho: self.ortho }
+    }
+}
+
+struct Anim {
+    from: View,
+    to: View,
+    start: f64,
+}
+
+fn smoothstep(t: f32) -> f32 {
+    t * t * (3.0 - 2.0 * t)
+}
 
 // GL objects; all are plain handles, so the struct is Copy and moves into the paint callback.
 #[derive(Clone, Copy)]
@@ -24,11 +53,13 @@ struct App {
     center: Vec3,
     radius: f32,
     bounds: [Vec3; 2], // model min/max (without the origin)
-    // Camera: orientation maps camera space (x right, y up, z back) to world; eye = target + rot * z * dist.
-    rot: Quat,
-    target: Vec3,
+    // Camera: eye = center + view.offset + view.rot * z * dist. view.ortho is the requested projection.
+    view: View,
     dist: f32,
-    ortho: bool,
+    anim: Option<Anim>, // view transition in progress; cancelled by mouse interaction
+    ortho_mix: f32,     // current projection, 0 = perspective .. 1 = orthographic; follows view.ortho over ANIM_SECS
+    icons: Icons,
+    axis_colors: [egui::Color32; 6], // +X -X +Y -Y +Z -Z, see axis_colors()
     plus: [bool; 3],
     lightness: f32,
     lit: bool,
@@ -37,60 +68,114 @@ struct App {
     peels: i32,
 }
 
+// Button icons, built once; egui caches each rasterized SVG as a texture per URI and size.
+struct Icons {
+    home: egui::Image<'static>,
+    ortho: egui::Image<'static>,
+    perspective: egui::Image<'static>,
+    eye: egui::Image<'static>, // display settings
+    axes: [[egui::Image<'static>; 2]; 3], // [axis][plus as usize]
+}
+
+impl Icons {
+    fn new() -> Self {
+        // The assets stroke with currentColor, which resvg renders black; draw them white so the button tint
+        // (image_tint_follows_text_color) gives them the text color.
+        fn load(name: &str, svg: &str) -> egui::Image<'static> {
+            egui::Image::from_bytes(format!("bytes://{name}.svg"), svg.replace("currentColor", "white").into_bytes())
+        }
+        macro_rules! icon {
+            ($name:literal) => {
+                load($name, include_str!(concat!("../assets/", $name, ".svg")))
+            };
+        }
+        Icons {
+            home: icon!("home"),
+            ortho: icon!("ortho"),
+            perspective: icon!("perspective"),
+            eye: icon!("eye"),
+            axes: [
+                [icon!("x_minus"), icon!("x_plus")],
+                [icon!("y_minus"), icon!("y_plus")],
+                [icon!("z_minus"), icon!("z_plus")],
+            ],
+        }
+    }
+}
+
+// Icon button. The button is exactly the SVG's own size (rasterized at that size × pixels_per_point); the SVGs
+// include their padding, so the button adds none. The SVGs are drawn white: unselected, the icon is tinted
+// with the widget text color; selected, it stays pure white, on the highlight color if one is given.
+fn icon_button(ui: &mut egui::Ui, icon: &egui::Image<'static>, selected: bool, highlight: Option<egui::Color32>, hover: &str) -> egui::Response {
+    let image = icon.clone().fit_to_original_size(1.0);
+    let mut button = egui::Button::image(image).image_tint_follows_text_color(!selected).selected(selected);
+    if let (true, Some(fill)) = (selected, highlight) {
+        button = button.fill(fill);
+    }
+    let padding = std::mem::replace(&mut ui.spacing_mut().button_padding, egui::Vec2::ZERO);
+    let response = ui.add(button);
+    ui.spacing_mut().button_padding = padding;
+    response.on_hover_text(hover)
+}
+
+impl App {
+    // Where the camera is heading: the end of the running transition (or the current view), with the
+    // requested projection.
+    fn goal(&self) -> View {
+        View { ortho: self.view.ortho, ..self.anim.as_ref().map_or(self.view, |a| a.to) }
+    }
+
+    // A button that moves the camera to `target`; highlighted while the goal is exactly that view.
+    // Returns (active before the press, pressed by click or shortcut); a press animates to `target`.
+    fn view_button(&mut self, ui: &mut egui::Ui, icon: &egui::Image<'static>, highlight: Option<egui::Color32>, hover: &str, target: View, shortcut: bool) -> (bool, bool) {
+        let active = self.goal() == target;
+        let pressed = icon_button(ui, icon, active, highlight, hover).clicked() || shortcut;
+        (active, pressed)
+    }
+
+    fn animate_to(&mut self, to: View, now: f64) {
+        self.anim = Some(Anim { from: self.view, to, start: now });
+        self.view.ortho = to.ortho;
+    }
+}
+
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let now = ui.input(|i| i.time);
+        // Keys 1-5 press the buttons in order (Reset, X, Y, Z, projection), unless a text field has focus.
+        use egui::Key::*;
+        let typing = ui.ctx().egui_wants_keyboard_input();
+        let shortcut = ui.input(|i| [Num1, Num2, Num3, Num4, Num5].map(|k| !typing && i.key_pressed(k)));
         // Buttons float on a higher layer, so they draw and take input above the full-window 3D view.
         egui::Area::new("buttons".into()).fixed_pos(egui::pos2(8.0, 8.0)).show(ui.ctx(), |ui| {
             ui.horizontal(|ui| {
-                let size = egui::Vec2::splat(ui.spacing().interact_size.y);
-                // Reset: three lines through the center, 60° apart.
-                let response = ui.add(egui::Button::new("").min_size(size)).on_hover_text("Reset view");
-                let (c, len) = (response.rect.center(), response.rect.shrink(5.0).height() / 2.0);
-                let stroke = ui.style().interact(&response).fg_stroke;
-                for k in 0..3 {
-                    let d = egui::Vec2::angled(std::f32::consts::FRAC_PI_2 + k as f32 * std::f32::consts::FRAC_PI_3) * len;
-                    ui.painter().line_segment([c - d, c + d], stroke);
-                }
-                if response.clicked() {
-                    (self.rot, self.target, self.dist) = default_camera(self.center, self.radius);
-                    self.ortho = false;
+                let home = home_view();
+                if self.view_button(ui, &self.icons.home.clone(), Some(HIGHLIGHT_GRAY), "Reset view (1)", home, shortcut[0]).1 {
+                    self.animate_to(home, now);
                 }
 
-                // Each axis button shows the view it last set (+ first) and is highlighted while the camera
-                // still has exactly that orientation; clicking it again switches to the opposite side.
+                // Each axis button shows the side it last set (+ first); pressing it while that view is active
+                // switches to the opposite side.
                 for i in 0..3 {
-                    let matches = self.rot.dot(axis_view(i, self.plus[i])).abs() > 0.99999;
-                    let label = format!("{}{}", if self.plus[i] { "+" } else { "-" }, ["X", "Y", "Z"][i]);
-                    if ui.add(egui::Button::new(label).selected(matches)).clicked() {
-                        if matches {
+                    let icon = self.icons.axes[i][self.plus[i] as usize].clone();
+                    let hover = format!("View from {}{} ({})", if self.plus[i] { "+" } else { "-" }, ["X", "Y", "Z"][i], i + 2);
+                    let highlight = self.axis_colors[2 * i + !self.plus[i] as usize];
+                    let (active, pressed) = self.view_button(ui, &icon, Some(highlight), &hover, axis_view(i, self.plus[i]), shortcut[i + 1]);
+                    if pressed {
+                        if active {
                             self.plus[i] = !self.plus[i];
                         }
-                        self.rot = axis_view(i, self.plus[i]);
-                        self.ortho = true;
+                        self.animate_to(axis_view(i, self.plus[i]), now);
                     }
                 }
 
-                // Projection toggle shows the current mode as a hash symbol: flat for orthographic, and for
-                // perspective narrowed towards the top like a grid on the floor seen at an angle.
-                let response = ui.add(egui::Button::new("").min_size(size)).on_hover_text(if self.ortho { "Orthographic" } else { "Perspective" });
-                if response.clicked() {
-                    self.ortho = !self.ortho;
-                }
-                let r = response.rect.shrink(5.0);
-                let stroke = ui.style().interact(&response).fg_stroke;
-                let top_scale = if self.ortho { 1.0 } else { 0.5 };
-                // u, v in 0..=1 across the hash; v = 0 is the top. Rows narrow linearly from bottom to top.
-                let at = |u: f32, v: f32| {
-                    let scale = top_scale + (1.0 - top_scale) * v;
-                    egui::pos2(r.center().x + (u - 0.5) * r.width() * scale, r.top() + v * r.height())
-                };
-                for t in [1.0 / 3.0, 2.0 / 3.0] {
-                    ui.painter().line_segment([at(t, 0.0), at(t, 1.0)], stroke);
-                    ui.painter().line_segment([at(0.0, t), at(1.0, t)], stroke);
+                let (icon, hover) = if self.view.ortho { (&self.icons.ortho, "Orthographic (5)") } else { (&self.icons.perspective, "Perspective (5)") };
+                if icon_button(ui, icon, false, None, hover).clicked() || shortcut[4] {
+                    self.view.ortho = !self.view.ortho;
                 }
 
                 let settings = egui::Id::new("settings");
-                let response = ui.add(egui::Button::new("⚙").selected(egui::Popup::is_id_open(ui.ctx(), settings)));
+                let response = icon_button(ui, &self.icons.eye, egui::Popup::is_id_open(ui.ctx(), settings), Some(HIGHLIGHT_GRAY), "Display settings");
                 egui::Popup::from_toggle_button_response(&response)
                     .id(settings)
                     .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
@@ -107,29 +192,57 @@ impl eframe::App for App {
             let rect = ui.max_rect();
             let response = ui.allocate_rect(rect, egui::Sense::drag());
             let aspect = rect.width() / rect.height();
+
+            // Advance the animations; keep frames coming until they finish.
+            if let Some(a) = &self.anim {
+                let t = ((now - a.start) / ANIM_SECS).min(1.0) as f32;
+                // Land exactly on the target (slerp at t = 1 may be off by an ulp), so view buttons compare equal.
+                let ortho = self.view.ortho;
+                self.view = View { ortho, ..if t >= 1.0 { a.to } else { a.from.lerp(a.to, smoothstep(t)) } };
+                if t >= 1.0 {
+                    self.anim = None;
+                }
+            }
+            let step = (ui.input(|i| i.stable_dt) as f64 / ANIM_SECS) as f32;
+            self.ortho_mix = if self.view.ortho { (self.ortho_mix + step).min(1.0) } else { (self.ortho_mix - step).max(0.0) };
+            if self.anim.is_some() || self.ortho_mix != self.view.ortho as i32 as f32 {
+                ui.ctx().request_repaint();
+            }
+
             // Half of the visible height at the target; FOV applies to the narrower window side.
             let h = self.dist * (FOV / 2.0).tan() / aspect.min(1.0);
             let delta = response.drag_delta();
+            let (scroll, pinch) = ui.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
+            let zooming = response.hovered() && (scroll != 0.0 || pinch != 1.0);
+            if response.dragged() || zooming {
+                self.anim = None; // the user takes over from wherever the transition is
+            }
             if response.dragged_by(egui::PointerButton::Primary) {
                 // Turntable orbit: yaw around world Z, pitch around the camera's right axis.
-                self.rot = Quat::from_rotation_z(-delta.x * 0.008) * self.rot * Quat::from_rotation_x(-delta.y * 0.008);
+                self.view.rot = Quat::from_rotation_z(-delta.x * 0.008) * self.view.rot * Quat::from_rotation_x(-delta.y * 0.008);
             } else if response.dragged_by(egui::PointerButton::Secondary) || response.dragged_by(egui::PointerButton::Middle) {
-                self.target -= self.rot * Vec3::new(delta.x, -delta.y, 0.0) * 2.0 * h / rect.height();
+                self.view.offset -= self.view.rot * Vec3::new(delta.x, -delta.y, 0.0) * 2.0 * h / rect.height();
             }
-            if response.hovered() {
-                let (scroll, pinch) = ui.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
+            if zooming {
                 self.dist *= (-scroll * 0.003).exp() / pinch;
             }
 
-            let view = look_at_mat4(self.target + self.rot * Vec3::Z * self.dist, self.target, self.rot * Vec3::Y);
-            let far = self.dist + self.radius * 10.0;
-            let proj = if self.ortho {
-                opengl::orthographic(-h * aspect, h * aspect, -h, h, -far, far)
+            // Projection blend as a dolly zoom: the field of view shrinks towards zero while the eye backs off
+            // so the visible height at the target stays h; at (nearly) zero it becomes a true orthographic view.
+            let (rot, target, dist) = (self.view.rot, self.center + self.view.offset, self.dist);
+            let half_fov = (h / dist).atan() * (1.0 - smoothstep(self.ortho_mix));
+            let (eye_dist, proj) = if half_fov < 1e-3 {
+                let far = dist + self.radius * 10.0;
+                (dist, opengl::orthographic(-h * aspect, h * aspect, -h, h, -far, far))
             } else {
-                opengl::perspective(2.0 * (h / self.dist).atan(), aspect, self.dist * 0.01, far)
+                // Near/far planes stay at the same world positions as in the plain perspective view.
+                let eye_dist = h / half_fov.tan();
+                let back = eye_dist - dist;
+                (eye_dist, opengl::perspective(2.0 * half_fov, aspect, back + dist * 0.01, back + dist + self.radius * 10.0))
             };
+            let view = look_at_mat4(target + rot * Vec3::Z * eye_dist, target, rot * Vec3::Y);
             let mvp = proj * view;
-            let light = self.rot * Vec3::new(0.3, 0.5, 1.0).normalize();
+            let light = rot * Vec3::new(0.3, 0.5, 1.0).normalize();
             // Direction colors share lightness and chroma and differ only in OKLCH hue, 60° apart
             // (order +X red, +Y green, +Z blue, -X cyan, -Y magenta, -Z yellow); passed to the shader as Oklab.
             let labs: Vec<f32> = [29.0, 149.0, 269.0, 209.0, 329.0, 89.0]
@@ -201,15 +314,29 @@ impl eframe::App for App {
                 })),
             });
             // Min/max of the model along each axis: a dot on the axis line plus its coordinate, drawn over the 3D view.
+            // Each label sits on the outer side of its dot along the axis on screen: the min label before the min dot
+            // (towards -axis), the max label after the max dot (towards +axis).
+            let to_screen = |p: Vec3| {
+                let clip = mvp * p.extend(1.0);
+                (clip.w > 0.0).then(|| rect.center() + egui::vec2(clip.x / clip.w * rect.width(), -clip.y / clip.w * rect.height()) / 2.0)
+            };
+            let font = egui::FontId::monospace(14.0);
             for i in 0..3 {
-                let color = [egui::Color32::from_rgb(255, 51, 51), egui::Color32::from_rgb(51, 255, 51), egui::Color32::from_rgb(77, 128, 255)][i];
-                for v in [self.bounds[0][i], self.bounds[1][i]] {
-                    let clip = mvp * (Vec3::AXES[i] * v).extend(1.0);
-                    if clip.w > 0.0 {
-                        let pos = rect.center() + egui::vec2(clip.x / clip.w * rect.width(), -clip.y / clip.w * rect.height()) / 2.0;
-                        ui.painter().circle_filled(pos, 4.0, color);
-                        ui.painter().text(pos + egui::vec2(6.0, -4.0), egui::Align2::LEFT_BOTTOM, format!("{v:.2}"), egui::FontId::monospace(14.0), color);
-                    }
+                let color = self.axis_colors[2 * i];
+                for (v, sign) in [(self.bounds[0][i], -1.0), (self.bounds[1][i], 1.0)] {
+                    let p = Vec3::AXES[i] * v;
+                    let Some(pos) = to_screen(p) else { continue };
+                    ui.painter().circle_filled(pos, 4.0, color);
+                    // Screen direction of the axis at the dot; falls back to up-right when it points at the viewer.
+                    let dir = to_screen(p + Vec3::AXES[i] * self.radius * 0.01)
+                        .map(|q| (q - pos) * sign)
+                        .filter(|d| d.length() > 1e-3)
+                        .map_or(egui::vec2(1.0, -1.0).normalized(), |d| d.normalized());
+                    let galley = ui.painter().layout_no_wrap(format!("{v:.2}"), font.clone(), color);
+                    let size = galley.size();
+                    // Push the label's center out until its box clears the dot by 6px along dir.
+                    let reach = 6.0 + (dir.x.abs() * size.x + dir.y.abs() * size.y) / 2.0;
+                    ui.painter().galley(pos + dir * reach - size / 2.0, galley, color);
                 }
             }
         }
@@ -221,17 +348,26 @@ impl eframe::App for App {
 }
 
 // Camera sits on axis i (positive or negative side) looking at the target; Z is up except for Z views, where Y is up.
-fn axis_view(i: usize, plus: bool) -> Quat {
+fn axis_view(i: usize, plus: bool) -> View {
     let back = Vec3::AXES[i] * if plus { 1.0 } else { -1.0 };
     let up = if i == 2 { Vec3::Y } else { Vec3::Z };
-    Quat::from_mat3(&Mat3::from_cols(up.cross(back), up, back))
+    View { rot: Quat::from_mat3(&Mat3::from_cols(up.cross(back), up, back)), offset: Vec3::ZERO, ortho: true }
 }
 
-fn default_camera(center: Vec3, radius: f32) -> (Quat, Vec3, f32) {
-    // Tilt 45° above the XY plane, then turn so the camera sits in the +X+Y quadrant (azimuth 45°):
-    // +X, +Y and +Z all point towards the viewer.
+// Opaque axis direction colors (gamma-encoded sRGB) in the order +X -X +Y -Y +Z -Z: OKLCH lightness 0.6,
+// chroma 0.1, with the face hues (opposite directions are 180° apart). Computed once at startup.
+fn axis_colors() -> [[f32; 3]; 6] {
+    [29.0, 209.0, 149.0, 329.0, 269.0, 89.0].map(|hue| {
+        let c: Srgb = Oklch::new(0.6, 0.1, hue).into_color();
+        [c.red, c.green, c.blue].map(|v| v.clamp(0.0, 1.0))
+    })
+}
+
+// Default view: tilted 45° above the XY plane and turned so the camera sits in the +X+Y quadrant
+// (azimuth 45°): +X, +Y and +Z all point towards the viewer. Perspective, centered on the model.
+fn home_view() -> View {
     let rot = Quat::from_rotation_z(3.0 * std::f32::consts::FRAC_PI_4) * Quat::from_rotation_x(std::f32::consts::FRAC_PI_4);
-    (rot, center, radius / (FOV / 2.0).tan() * 1.1)
+    View { rot, offset: Vec3::ZERO, ortho: false }
 }
 
 fn main() {
@@ -262,12 +398,13 @@ fn main() {
         }
     }
     let tri_count = (data.len() / 27) as i32;
+    let axis_colors = axis_colors();
     // Camera framing covers the model and the origin.
     let (center, radius) = ((lo.min(Vec3::ZERO) + hi.max(Vec3::ZERO)) / 2.0, (hi.max(Vec3::ZERO) - lo.min(Vec3::ZERO)).length() / 2.0);
     // Effectively infinite axis lines through the origin; zero normal marks them unlit.
     for i in 0..3 {
         for end in [-1e4, 1e4] {
-            data.extend((Vec3::AXES[i] * radius * end).to_array().into_iter().chain([0.0; 3]).chain([[1.0, 0.2, 0.2], [0.2, 1.0, 0.2], [0.3, 0.5, 1.0]][i]));
+            data.extend((Vec3::AXES[i] * radius * end).to_array().into_iter().chain([0.0; 3]).chain(axis_colors[2 * i]));
         }
     }
 
@@ -342,8 +479,12 @@ fn main() {
             });
             gl.bind_framebuffer(glow::FRAMEBUFFER, None);
             let gl = Gl { scene, composite, vao, layer_fbo, accum_fbo, layer, accum, depth: [depth0, depth1] };
-            let (rot, target, dist) = default_camera(center, radius);
-            Ok(Box::new(App { gl, tri_count, center, radius, bounds: [lo, hi], rot, target, dist, ortho: false, plus: [true; 3], lightness: 0.7, lit: true, chroma: 0.15, transparency: 0.6, peels: 8 }))
+            egui_extras::install_image_loaders(&cc.egui_ctx);
+            let dist = radius / (FOV / 2.0).tan() * 1.1; // frames the model and origin
+            Ok(Box::new(App { gl, tri_count, center, radius, bounds: [lo, hi], view: home_view(), dist, anim: None, ortho_mix: 0.0, icons: Icons::new(), axis_colors: axis_colors.map(|c| {
+                let [r, g, b] = c.map(|v| (v * 255.0).round() as u8);
+                egui::Color32::from_rgb(r, g, b)
+            }), plus: [true; 3], lightness: 0.7, lit: true, chroma: 0.15, transparency: 0.35, peels: 8 }))
         }),
     )
     .unwrap();
