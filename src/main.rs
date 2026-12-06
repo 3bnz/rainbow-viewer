@@ -1,6 +1,7 @@
 use eframe::{egui, egui_glow, glow, glow::HasContext};
 use palette::{IntoColor, Oklab, Oklch, Srgb};
 use glam::{Mat3, Quat, Vec3, camera::rh::{proj::opengl, view::look_at_mat4}};
+use notify_debouncer_mini::{DebounceEventResult, DebouncedEventBatch, Debouncer, new_debouncer, notify::{RecommendedWatcher, RecursiveMode}};
 use std::io::Read;
 
 const FOV: f32 = 0.5; // vertical field of view in radians; ortho uses the same visible height at the target
@@ -51,6 +52,7 @@ struct Gl {
     layer: glow::Texture,
     accum: glow::Texture,
     depth: [glow::Texture; 2],
+    vbo: glow::Buffer, // model triangles followed by the 6 axis line vertices
     max_tex: i32,   // GL_MAX_TEXTURE_SIZE; caps the supersampled target size
     max_line: f32,  // widest supported line (ALIASED_LINE_WIDTH_RANGE max)
 }
@@ -61,6 +63,8 @@ struct App {
     center: Vec3,
     radius: f32,
     bounds: [Vec3; 2], // model min/max (without the origin)
+    _watcher: Debouncer<RecommendedWatcher>, // kept alive: dropping it stops watching
+    reload: std::sync::mpsc::Receiver<Result<Mesh, String>>, // models loaded by the watcher thread
     // Camera: eye = center + view.offset + view.rot * z * dist. view.ortho is the requested projection.
     view: View,
     dist: f32,
@@ -171,7 +175,18 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        // Apply the newest model from the file watcher. A failed load (e.g. a half-written file) keeps the current
+        // model; the write that completes it triggers another load. The camera stays where it is.
+        if let Some(result) = self.reload.try_iter().last() {
+            match result {
+                Ok(mesh) => {
+                    unsafe { upload(frame.gl().unwrap(), self.gl.vbo, &mesh.data) };
+                    (self.tri_count, self.bounds, self.center, self.radius) = (mesh.tri_count, mesh.bounds, mesh.center, mesh.radius);
+                }
+                Err(e) => eprintln!("reload failed: {e}"),
+            }
+        }
         let now = ui.input(|i| i.time);
         // FPS counter: worst frame rate per FPS_WINDOW, updated once per window. Frames only happen on
         // demand, so an interval counts only if the previous frame was part of continuous rendering (it asked for an
@@ -612,26 +627,46 @@ fn thousands(n: u64) -> String {
     out
 }
 
-fn main() {
+// A loaded model: flat-shaded vertex buffer (position, normal, color per vertex; 3 floats each) with the
+// axis lines appended after the triangles, plus the framing derived from it.
+struct Mesh {
+    data: Vec<f32>,
+    tri_count: i32,
+    bounds: [Vec3; 2], // model min/max (without the origin)
+    center: Vec3,
+    radius: f32,
+}
+
+// Errors instead of panics: the file may be read while it is still being written.
+fn load(path: &std::path::Path) -> Result<Mesh, String> {
     let mut xml = String::new();
-    zip::ZipArchive::new(std::fs::File::open(std::env::args().nth(1).unwrap_or("model.3mf".into())).unwrap())
-        .unwrap()
+    zip::ZipArchive::new(std::fs::File::open(path).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?
         .by_name("3D/3dmodel.model")
-        .unwrap()
+        .map_err(|e| e.to_string())?
         .read_to_string(&mut xml)
-        .unwrap();
-    let doc = roxmltree::Document::parse(&xml).unwrap();
-    // Flat-shaded vertex buffer: position, normal, color per vertex (3 floats each).
+        .map_err(|e| e.to_string())?;
+    let doc = roxmltree::Document::parse(&xml).map_err(|e| e.to_string())?;
     let mut data: Vec<f32> = Vec::new();
     let (mut lo, mut hi) = (Vec3::INFINITY, Vec3::NEG_INFINITY);
     for mesh in doc.descendants().filter(|n| n.has_tag_name("mesh")) {
-        let verts: Vec<Vec3> = mesh
+        let verts = mesh
             .descendants()
             .filter(|n| n.has_tag_name("vertex"))
-            .map(|n| Vec3::from_array(["x", "y", "z"].map(|a| n.attribute(a).unwrap().parse().unwrap())))
-            .collect();
+            .map(|n| {
+                let mut v = [0.0; 3];
+                for (v, a) in v.iter_mut().zip(["x", "y", "z"]) {
+                    *v = n.attribute(a).and_then(|s| s.parse().ok()).ok_or("bad vertex")?;
+                }
+                Ok(Vec3::from_array(v))
+            })
+            .collect::<Result<Vec<Vec3>, String>>()?;
         for n in mesh.descendants().filter(|n| n.has_tag_name("triangle")) {
-            let [a, b, c] = ["v1", "v2", "v3"].map(|a| verts[n.attribute(a).unwrap().parse::<usize>().unwrap()]);
+            let mut tri = [Vec3::ZERO; 3];
+            for (p, a) in tri.iter_mut().zip(["v1", "v2", "v3"]) {
+                *p = n.attribute(a).and_then(|s| s.parse::<usize>().ok()).and_then(|i| verts.get(i)).copied().ok_or("bad triangle")?;
+            }
+            let [a, b, c] = tri;
             let normal = (b - a).cross(c - a).normalize_or_zero();
             for p in [a, b, c] {
                 (lo, hi) = (lo.min(p), hi.max(p));
@@ -640,15 +675,34 @@ fn main() {
         }
     }
     let tri_count = (data.len() / 27) as i32;
-    let axis_colors = axis_colors();
     // Camera framing covers the model and the origin.
     let (center, radius) = ((lo.min(Vec3::ZERO) + hi.max(Vec3::ZERO)) / 2.0, (hi.max(Vec3::ZERO) - lo.min(Vec3::ZERO)).length() / 2.0);
     // Effectively infinite axis lines through the origin; zero normal marks them unlit.
+    let axis_colors = axis_colors();
     for i in 0..3 {
         for end in [-1e4, 1e4] {
             data.extend((Vec3::AXES[i] * radius * end).to_array().into_iter().chain([0.0; 3]).chain(axis_colors[2 * i]));
         }
     }
+    Ok(Mesh { data, tri_count, bounds: [lo, hi], center, radius })
+}
+
+unsafe fn upload(gl: &glow::Context, vbo: glow::Buffer, data: &[f32]) {
+    unsafe {
+        gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
+        gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, &data.iter().flat_map(|f| f.to_ne_bytes()).collect::<Vec<u8>>(), glow::STATIC_DRAW);
+    }
+}
+
+fn main() {
+    let path = std::path::PathBuf::from(std::env::args().nth(1).unwrap_or("model.3mf".into()));
+    let mesh = load(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let Mesh { tri_count, bounds, center, radius, .. } = mesh;
+    let axis_colors = axis_colors();
+    // Watch the directory rather than the file: saving often writes a temp file and renames it over the
+    // original, which would end a watch on the file itself.
+    let dir = std::fs::canonicalize(path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(".".as_ref())).unwrap();
+    let file = dir.join(path.file_name().unwrap());
 
     eframe::run_native(
         "3MF viewer",
@@ -715,8 +769,8 @@ fn main() {
             );
             let vao = gl.create_vertex_array().unwrap();
             gl.bind_vertex_array(Some(vao));
-            gl.bind_buffer(glow::ARRAY_BUFFER, Some(gl.create_buffer().unwrap()));
-            gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, &data.iter().flat_map(|f| f.to_ne_bytes()).collect::<Vec<u8>>(), glow::STATIC_DRAW);
+            let vbo = gl.create_buffer().unwrap();
+            upload(gl, vbo, &mesh.data);
             for i in 0..3 {
                 gl.enable_vertex_attrib_array(i);
                 gl.vertex_attrib_pointer_f32(i, 3, glow::FLOAT, false, 36, i as i32 * 12);
@@ -738,10 +792,30 @@ fn main() {
             let max_tex = gl.get_parameter_i32(glow::MAX_TEXTURE_SIZE);
             let mut line_range = [1.0f32; 2];
             gl.get_parameter_f32_slice(glow::ALIASED_LINE_WIDTH_RANGE, &mut line_range);
-            let gl = Gl { scene, composite, vao, layer_fbo, accum_fbo, layer, accum, depth: [depth0, depth1], max_tex, max_line: line_range[1] };
+            let gl = Gl { scene, composite, vao, layer_fbo, accum_fbo, layer, accum, depth: [depth0, depth1], vbo, max_tex, max_line: line_range[1] };
             egui_extras::install_image_loaders(&cc.egui_ctx);
+            // Live reload: the debouncer coalesces bursts of events (a save is several writes) and calls back on its
+            // own thread, which parses the file there and hands the result to the UI thread. eframe only paints on
+            // demand, so it then requests a repaint: that wakes the event loop, and App::ui picks up the new mesh.
+            let (tx, reload) = std::sync::mpsc::channel();
+            let ctx = cc.egui_ctx.clone();
+            let mut watcher = new_debouncer(std::time::Duration::from_millis(200), move |res: DebounceEventResult| {
+                let changed = match res {
+                    Ok(DebouncedEventBatch::Events(events)) => events.iter().any(|e| e.path == file),
+                    Ok(_) => true, // Rescan (events were lost) or a future variant: reload to be safe
+                    Err(e) => {
+                        eprintln!("watch error: {e}");
+                        false
+                    }
+                };
+                if changed && tx.send(load(&file)).is_ok() {
+                    ctx.request_repaint();
+                }
+            })
+            .unwrap();
+            watcher.watcher().watch(&dir, RecursiveMode::NonRecursive).unwrap();
             let dist = radius / (FOV / 2.0).tan() * 1.1; // frames the model and origin
-            Ok(Box::new(App { gl, tri_count, center, radius, bounds: [lo, hi], view: home_view(true), dist, anim: None, ortho_mix: 0.0, icons: Icons::new(), axis_colors: axis_colors.map(|c| {
+            Ok(Box::new(App { gl, tri_count, center, radius, bounds, _watcher: watcher, reload, view: home_view(true), dist, anim: None, ortho_mix: 0.0, icons: Icons::new(), axis_colors: axis_colors.map(|c| {
                 let [r, g, b] = c.map(|v| (v * 255.0).round() as u8);
                 egui::Color32::from_rgb(r, g, b)
             }), plus: [true; 3], home_plus: true, lightness: 0.7, shadow: 0.7, chroma: 0.15, opacity: 0.65, show_axes: true, show_mesh: false, show_dimensions: false, peels: 4, fps: None, fps_start: 0.0, fps_worst_dt: 0.0, pointer_down: false, arrow_start: [None; 4], ssaa: 2 }))
