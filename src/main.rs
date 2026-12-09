@@ -34,9 +34,8 @@ const MOMENTUM_SMOOTH: f32 = 0.05; // s: time constant of the low-pass filter on
 const MOMENTUM_STALE: f64 = 0.08; // s: input resting this long before release means no momentum
 const MOMENTUM_MIN: f32 = 0.15; // rad/s: coasting slower than this stops
 const SPRING_K: f32 = 15.0; // 1/s: natural frequency of the springs to a view and to the projection
-// Damping ratio of the springs to a view and to the projection: below 1 they overshoot once a little and settle
-// back. Overshoot is exp(-pi zeta / sqrt(1 - zeta^2)): 0.69 gives 5%, settling in about 0.5 s. The projection
-// bounces only on the perspective side (a slightly wider field of view); past orthographic it is clamped.
+// Damping ratio of the springs to a view: below 1 they overshoot once a little and settle back. Overshoot is
+// exp(-pi zeta / sqrt(1 - zeta^2)): 0.69 gives 5%, settling in about 0.5 s.
 const VIEW_DAMPING: f32 = 0.69;
 // Highlight of the Reset and display-settings buttons: neutral gray at the axis colors' OKLCH lightness 0.6.
 const HIGHLIGHT_GRAY: egui::Color32 = egui::Color32::from_gray(128);
@@ -320,11 +319,12 @@ impl Camera {
             }
             _ => {}
         }
-        // The projection blend uses the same spring, so it stays smooth when toggled mid-transition.
+        // The projection blend is a critically damped spring, so it stays smooth when toggled mid-transition. A
+        // quick double toggle can still carry it past the goal; it then stops there rather than swinging back.
         let goal_mix = self.view.ortho as i32 as f32;
         if self.ortho_mix != goal_mix || self.ortho_vel != 0.0 {
-            let (m, v) = spring_step(self.ortho_mix - goal_mix, self.ortho_vel, VIEW_DAMPING, dt);
-            if m.abs() < 1e-4 && v.abs() < 1e-3 {
+            let (m, v) = spring_step(self.ortho_mix - goal_mix, self.ortho_vel, 1.0, dt);
+            if (m.abs() < 1e-4 && v.abs() < 1e-3) || !(0.0..=1.0).contains(&(goal_mix + m)) {
                 (self.ortho_mix, self.ortho_vel) = (goal_mix, 0.0);
             } else {
                 (self.ortho_mix, self.ortho_vel) = (goal_mix + m, v);
@@ -814,7 +814,7 @@ impl eframe::App for App {
                 self.model.center + self.camera.view.offset,
                 self.camera.dist,
             );
-            let half_fov = (h / dist).atan() * (1.0 - self.camera.ortho_mix.min(1.0));
+            let half_fov = (h / dist).atan() * (1.0 - self.camera.ortho_mix);
             let (eye_dist, proj) = if half_fov < 1e-3 {
                 let far = dist + self.model.radius * 10.0;
                 (
