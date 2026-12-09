@@ -1,7 +1,12 @@
-use eframe::{egui, egui_glow, glow, glow::HasContext};
+mod gestures;
+mod render;
+
+use eframe::{egui, egui_wgpu};
+use render::Renderer;
 use palette::{IntoColor, Oklab, Oklch, Srgb};
-use glam::{Mat3, Quat, Vec3, camera::rh::{proj::opengl, view::look_at_mat4}};
+use glam::{Quat, Vec3, camera::rh::{proj::directx, view::look_at_mat4}};
 use notify_debouncer_mini::{DebounceEventResult, DebouncedEventBatch, Debouncer, new_debouncer, notify::{RecommendedWatcher, RecursiveMode}};
+use raw_window_handle::HasDisplayHandle;
 use std::io::Read;
 
 const FOV: f32 = 0.5; // vertical field of view in radians; ortho uses the same visible height at the target
@@ -10,66 +15,118 @@ const ARROW_STEP: f32 = std::f32::consts::PI / 12.0; // 15°: orbit per arrow ke
 const FPS_WINDOW: f64 = 0.5; // FPS counter aggregation window in seconds: the worst frame rate is published once per window
 const HOLD_SECS: f64 = 0.25; // an arrow key held at least this long orbits continuously instead of stepping
 const ORBIT_SPEED: f32 = std::f32::consts::FRAC_PI_2; // 90°/s: continuous orbit while an arrow key is held
-const MESH_WIDTH: f32 = 1.0; // wireframe edge width in screen pixels (half drawn by each of the two faces sharing an edge)
-const AXIS_WIDTH: f32 = 4.0; // axis line width in screen pixels (drawn at AXIS_WIDTH × the supersampling factor)
+// An axis line pointing (nearly) straight at the camera degenerates to a dot or a stub, so it fades out: hidden
+// within AXIS_HIDE_DEG of the view direction, fading in up to AXIS_SHOW_DEG, fully visible beyond.
+const AXIS_HIDE_DEG: f32 = 5.0;
+const AXIS_SHOW_DEG: f32 = 10.0;
+const ORBIT_PER_POINT: f32 = 0.008; // radians of orbit per point of drag or trackpad scroll
+// Camera motion physics (see Motion). Everything integrates in closed form over the real elapsed time, not frame
+// counts, so coasting distance and settle time are the same at any (or an uneven) frame rate.
+const MOMENTUM_DECAY: f32 = 4.0; // 1/s: coasting angular velocity scales by exp(-MOMENTUM_DECAY * seconds)
+const MOMENTUM_SMOOTH: f32 = 0.05; // s: time constant of the low-pass filter on the measured input velocity
+const MOMENTUM_STALE: f64 = 0.08; // s: input resting this long before release means no momentum
+const MOMENTUM_MIN: f32 = 0.15; // rad/s: coasting slower than this stops
+const SPRING_K: f32 = 15.0; // 1/s: natural frequency of the springs to a view and to the projection
+// Damping ratio of the springs to a view and to the projection: below 1 they overshoot once a little and settle
+// back. Overshoot is exp(-pi zeta / sqrt(1 - zeta^2)): 0.69 gives 5%, settling in about 0.5 s. The projection
+// bounces only on the perspective side (a slightly wider field of view); past orthographic it is clamped.
+const VIEW_DAMPING: f32 = 0.69;
 // Highlight of the Reset and display-settings buttons: neutral gray at the axis colors' OKLCH lightness 0.6.
 const HIGHLIGHT_GRAY: egui::Color32 = egui::Color32::from_gray(128);
 
-// What the view buttons set and compare: orientation (maps camera space, x right / y up / z back, to world),
-// target relative to the model center, and projection. Zoom is separate (App::dist) and never part of a view.
+// What the view buttons set and compare: orientation, target relative to the model center, and projection. Zoom
+// is separate (App::dist) and never part of a view. The orientation is a turntable: yaw around world Z, then pitch
+// around the camera's right axis (0 = looking straight down, pi/2 = level, pi = straight up). There is no roll, so
+// world Z always stays vertical on screen (upside down when pitched past the pole); every preset view is exactly
+// such a pair. Both angles are kept wrapped to (-pi, pi].
 #[derive(Clone, Copy, PartialEq)]
 struct View {
-    rot: Quat,
+    yaw: f32,
+    pitch: f32,
     offset: Vec3,
     ortho: bool,
 }
 
 impl View {
-    // Slerp the rotation and lerp the offset; projection is animated separately (App::ortho_mix).
-    fn lerp(self, to: View, t: f32) -> View {
-        View { rot: self.rot.slerp(to.rot, t), offset: self.offset.lerp(to.offset, t), ortho: self.ortho }
+    // Camera space (x right, y up, z back) to world.
+    fn rot(&self) -> Quat {
+        Quat::from_rotation_z(self.yaw) * Quat::from_rotation_x(self.pitch)
+    }
+
+    fn angles(&self) -> egui::Vec2 {
+        egui::vec2(self.yaw, self.pitch)
+    }
+
+    fn with_angles(self, a: egui::Vec2) -> View {
+        View { yaw: wrap_angle(a.x), pitch: wrap_angle(a.y), ..self }
     }
 }
 
-struct Anim {
-    from: View,
-    to: View,
-    start: f64,
+// Angle wrapped to (-pi, pi], so springs take the shortest way round and the angles don't grow without bound.
+fn wrap_angle(a: f32) -> f32 {
+    use std::f32::consts::{PI, TAU};
+    let w = (a + PI).rem_euclid(TAU) - PI;
+    if w <= -PI { w + TAU } else { w }
+}
+
+// Who moves the camera. The angular velocity App::omega (yaw and pitch rates) is shared by all of them, so
+// handing over between inputs, coasting and springs never makes the rotation speed jump.
+#[derive(Clone, Copy, PartialEq)]
+enum Motion {
+    Free,          // coasting on omega with exponential decay (at rest when omega is zero)
+    Held(Input),   // the user rotates directly; omega follows the measured input velocity
+    Spring(View),  // critically damped spring to a view, starting from the current omega
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Input {
+    Drag,
+    Scroll,
+    Keys,
+}
+
+// Exact step over dt of a damped spring x'' = -k^2 x - 2 zeta k x' (k = SPRING_K) towards 0, from position x and
+// velocity v. Closed form, so the motion is the same at any frame rate.
+fn spring_step<T>(x: T, v: T, zeta: f32, dt: f32) -> (T, T)
+where
+    T: Copy + std::ops::Add<Output = T> + std::ops::Sub<Output = T> + std::ops::Mul<f32, Output = T>,
+{
+    let k = SPRING_K;
+    let e = (-zeta * k * dt).exp();
+    if zeta >= 1.0 {
+        // Critically damped: x(t) = (x0 + (v0 + k x0) t) e^(-kt). (Overdamping is not used.)
+        let c = v + x * k;
+        return ((x + c * dt) * e, (v - c * (k * dt)) * e);
+    }
+    // Underdamped: oscillates at wd = k sqrt(1 - zeta^2) inside the envelope e^(-zeta k t).
+    let wd = k * (1.0 - zeta * zeta).sqrt();
+    let (sin, cos) = (wd * dt).sin_cos();
+    let x1 = (x * cos + (v + x * (zeta * k)) * (sin / wd)) * e;
+    let v1 = (v * cos - (x * (k * k) + v * (zeta * k)) * (sin / wd)) * e;
+    (x1, v1)
 }
 
 fn smoothstep(t: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-// GL objects; all are plain handles, so the struct is Copy and moves into the paint callback.
-#[derive(Clone, Copy)]
-struct Gl {
-    scene: glow::Program,
-    composite: glow::Program,
-    vao: glow::VertexArray,
-    layer_fbo: glow::Framebuffer, // color = layer, depth = depth[i % 2] (ping-pong per peel)
-    accum_fbo: glow::Framebuffer, // color = accum
-    layer: glow::Texture,
-    accum: glow::Texture,
-    depth: [glow::Texture; 2],
-    vbo: glow::Buffer, // model triangles followed by the 6 axis line vertices
-    max_tex: i32,   // GL_MAX_TEXTURE_SIZE; caps the supersampled target size
-    max_line: f32,  // widest supported line (ALIASED_LINE_WIDTH_RANGE max)
-}
-
 struct App {
-    gl: Gl,
     tri_count: i32,
     center: Vec3,
     radius: f32,
     bounds: [Vec3; 2], // model min/max (without the origin)
     _watcher: Debouncer<RecommendedWatcher>, // kept alive: dropping it stops watching
     reload: std::sync::mpsc::Receiver<Result<Mesh, String>>, // models loaded by the watcher thread
-    // Camera: eye = center + view.offset + view.rot * z * dist. view.ortho is the requested projection.
+    // Camera: eye = center + view.offset + view.rot() * z * dist. view.ortho is the requested projection.
     view: View,
     dist: f32,
-    anim: Option<Anim>, // view transition in progress; cancelled by mouse interaction
-    ortho_mix: f32,     // current projection, 0 = perspective .. 1 = orthographic; follows view.ortho over ANIM_SECS
+    motion: Motion,
+    omega: egui::Vec2, // angular velocity: (yaw, pitch) rates in rad/s
+    offset_vel: Vec3, // velocity of view.offset while a spring moves it
+    last_frame: f64,  // time of the previous frame, for integrating the motion
+    animating: bool,  // the previous frame was part of continuous motion (it asked for the next frame)
+    ortho_mix: f32,     // current projection, 0 = perspective .. 1 = orthographic; springs to view.ortho
+    ortho_vel: f32,     // rate of ortho_mix, per second
     icons: Icons,
     axis_colors: [egui::Color32; 6], // +X -X +Y -Y +Z -Z, see axis_colors()
     plus: [bool; 3],
@@ -87,7 +144,12 @@ struct App {
     fps_worst_dt: f32,   // longest continuous frame interval in the current window (0 = none yet)
     pointer_down: bool,  // a pointer button was held last frame (drags produce frames continuously)
     arrow_start: [Option<f64>; 4], // when each arrow key (left, right, up, down) went down; None = not held
-    ssaa: i32, // supersampling factor: 1 (off), 2 or 4; the 3D view renders at ssaa× per side and is box-filtered down
+    msaa: bool,           // 4× multisampling of the 3D view (peeled per sample)
+    msaa_supported: bool, // per-sample shading is available (not on the GL fallback), so MSAA can be offered
+    gestures: Option<gestures::Gestures>, // Wayland trackpad pinch and hold (winit reports neither there)
+    trackpad_scroll: bool, // the latest scroll came from a trackpad (pixel deltas): orbit instead of zoom
+    input_rate: egui::Vec2, // smoothed (yaw, pitch) rate in rad/s of the drag or trackpad scroll in progress
+    last_input: f64,        // time of the last orbit movement by drag or trackpad
 }
 
 // Button icons, built once; egui caches each rasterized SVG as a texture per URI and size.
@@ -157,7 +219,10 @@ impl App {
     // Where the camera is heading: the end of the running transition (or the current view), with the
     // requested projection.
     fn goal(&self) -> View {
-        View { ortho: self.view.ortho, ..self.anim.as_ref().map_or(self.view, |a| a.to) }
+        match self.motion {
+            Motion::Spring(to) => View { ortho: self.view.ortho, ..to },
+            _ => self.view,
+        }
     }
 
     // A button that moves the camera to `target`; highlighted while the goal is exactly that view.
@@ -168,9 +233,57 @@ impl App {
         (active, pressed)
     }
 
+    // Spring to a view from the current motion; omega carries over, so a coasting view curves into the target.
     fn animate_to(&mut self, to: View, now: f64) {
-        self.anim = Some(Anim { from: self.view, to, start: now });
+        if matches!(self.motion, Motion::Held(_)) && now - self.last_input > MOMENTUM_STALE {
+            self.omega = egui::Vec2::ZERO; // the held input had come to rest
+        }
+        if !matches!(self.motion, Motion::Spring(_)) {
+            self.offset_vel = Vec3::ZERO;
+        }
+        self.motion = Motion::Spring(to);
         self.view.ortho = to.ortho;
+    }
+
+    // An orbit step made directly by the user. The velocity comes from the real time between movements, low-pass
+    // filtered with a time-based factor; after a pause the old velocity is stale, so it restarts from rest.
+    fn orbit_by(&mut self, input: Input, yaw: f32, pitch: f32, now: f64) {
+        self.view = self.view.with_angles(self.view.angles() + egui::vec2(yaw, pitch));
+        let dt = (now - self.last_input) as f32;
+        if dt > MOMENTUM_STALE as f32 {
+            self.input_rate = egui::Vec2::ZERO;
+        } else if dt > 0.0 {
+            let a = 1.0 - (-dt / MOMENTUM_SMOOTH).exp();
+            self.input_rate += (egui::vec2(yaw, pitch) / dt - self.input_rate) * a;
+        }
+        self.last_input = now;
+        self.omega = self.input_rate;
+        self.motion = Motion::Held(input);
+    }
+
+    // Catch the moving view, like grabbing a spinning globe: instead of stopping dead it springs to rest a little
+    // ahead, at the pose the current velocity would reach in 1/SPRING_K seconds. With critical damping that is a
+    // smooth exponential brake (x = -v/k makes the spring's linear term vanish); the underdamping adds a small
+    // settle. Springs to a view are caught the same way.
+    fn catch(&mut self) {
+        if !matches!(self.motion, Motion::Spring(_)) {
+            self.offset_vel = Vec3::ZERO;
+            if self.omega == egui::Vec2::ZERO {
+                return; // at rest (or held still): nothing to catch
+            }
+        }
+        let offset = self.view.offset + self.offset_vel / SPRING_K;
+        self.motion = Motion::Spring(View { offset, ..self.view.with_angles(self.view.angles() + self.omega / SPRING_K) });
+    }
+
+    // The user lets go: coast on the current velocity, unless the input had come to rest before release.
+    fn release(&mut self, input: Input, now: f64) {
+        if self.motion == Motion::Held(input) {
+            self.motion = Motion::Free;
+            if now - self.last_input > MOMENTUM_STALE {
+                self.omega = egui::Vec2::ZERO;
+            }
+        }
     }
 }
 
@@ -181,7 +294,9 @@ impl eframe::App for App {
         if let Some(result) = self.reload.try_iter().last() {
             match result {
                 Ok(mesh) => {
-                    unsafe { upload(frame.gl().unwrap(), self.gl.vbo, &mesh.data) };
+                    let rs = frame.wgpu_render_state().unwrap();
+                    let mut egui_renderer = rs.renderer.write();
+                    egui_renderer.callback_resources.get_mut::<Renderer>().unwrap().upload(&rs.device, &mesh.data, &mesh.axes);
                     (self.tri_count, self.bounds, self.center, self.radius) = (mesh.tri_count, mesh.bounds, mesh.center, mesh.radius);
                 }
                 Err(e) => eprintln!("reload failed: {e}"),
@@ -214,6 +329,7 @@ impl eframe::App for App {
         // press time is recorded once and repeats find it already set.
         let (mut tap, mut hold) = ([false; 4], [false; 4]);
         let mut wait: Option<f64> = None; // time until the earliest pending hold starts
+        let mut hold_start = f64::INFINITY; // when the earliest current hold began orbiting
         ui.input(|i| {
             for (j, k) in [ArrowLeft, ArrowRight, ArrowUp, ArrowDown].into_iter().enumerate() {
                 let start = &mut self.arrow_start[j];
@@ -232,6 +348,7 @@ impl eframe::App for App {
                     *start = None; // release lost (e.g. focus change): drop it without a step
                 } else if now - t0 >= HOLD_SECS {
                     hold[j] = true;
+                    hold_start = hold_start.min(t0 + HOLD_SECS);
                 } else {
                     wait = Some(wait.map_or(HOLD_SECS - (now - t0), |w| w.min(HOLD_SECS - (now - t0))));
                 }
@@ -241,17 +358,23 @@ impl eframe::App for App {
         let (yaw, pitch) = dir(tap);
         if yaw != 0.0 || pitch != 0.0 {
             let goal = self.goal();
-            let rot = (Quat::from_rotation_z(-yaw * ARROW_STEP) * goal.rot * Quat::from_rotation_x(pitch * ARROW_STEP)).normalize();
-            self.animate_to(View { rot, ..goal }, now);
+            self.animate_to(goal.with_angles(goal.angles() + egui::vec2(-yaw, pitch) * ARROW_STEP), now);
         }
         if hold.contains(&true) {
+            // Orbit for the real time since the previous frame, but not from before the hold began.
             let (yaw, pitch) = dir(hold);
-            let a = ORBIT_SPEED * ui.input(|i| i.stable_dt);
-            self.anim = None; // the user takes over from wherever the transition is
-            self.view.rot = (Quat::from_rotation_z(-yaw * a) * self.view.rot * Quat::from_rotation_x(pitch * a)).normalize();
+            let rates = egui::vec2(-yaw, pitch) * ORBIT_SPEED;
+            let a = (now - self.last_frame.max(hold_start)).max(0.0) as f32;
+            self.view = self.view.with_angles(self.view.angles() + rates * a);
+            self.omega = rates;
+            self.last_input = now;
+            self.motion = Motion::Held(Input::Keys);
             ui.ctx().request_repaint();
-        } else if let Some(w) = wait {
-            ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(w));
+        } else {
+            self.release(Input::Keys, now);
+            if let Some(w) = wait {
+                ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(w));
+            }
         }
         // Buttons float on a higher layer, so they draw and take input above the full-window 3D view.
         egui::Area::new("buttons".into()).fixed_pos(egui::pos2(8.0, 8.0)).show(ui.ctx(), |ui| {
@@ -327,7 +450,11 @@ impl eframe::App for App {
                             g.row("Depth", |ui| slider(ui, &mut self.peels, 1..=64));
                         });
                         group(ui, "Rendering", |g| {
-                            g.row("SSAA", |ui| segmented(ui, &mut self.ssaa, [(1, "Off"), (2, "2x"), (4, "4x")]));
+                            if self.msaa_supported {
+                                g.row("MSAA", |ui| {
+                                    ui.add(egui::Checkbox::without_text(&mut self.msaa));
+                                });
+                            }
                             g.row("FPS", |ui| {
                                 ui.label(self.fps.map_or("idle".to_owned(), |f| format!("{f:.0}")));
                             });
@@ -343,145 +470,161 @@ impl eframe::App for App {
             let response = ui.allocate_rect(rect, egui::Sense::drag());
             let aspect = rect.width() / rect.height();
 
-            // Advance the animations; keep frames coming until they finish.
-            if let Some(a) = &self.anim {
-                let t = ((now - a.start) / ANIM_SECS).min(1.0) as f32;
-                // Land exactly on the target (slerp at t = 1 may be off by an ulp), so view buttons compare equal.
-                let ortho = self.view.ortho;
-                self.view = View { ortho, ..if t >= 1.0 { a.to } else { a.from.lerp(a.to, smoothstep(t)) } };
-                if t >= 1.0 {
-                    self.anim = None;
-                }
-            }
-            let step = (ui.input(|i| i.stable_dt) as f64 / ANIM_SECS) as f32;
-            self.ortho_mix = if self.view.ortho { (self.ortho_mix + step).min(1.0) } else { (self.ortho_mix - step).max(0.0) };
-            if self.anim.is_some() || self.ortho_mix != self.view.ortho as i32 as f32 {
-                ui.ctx().request_repaint();
-            }
-
             // Half of the visible height at the target; FOV applies to the narrower window side.
             let h = self.dist * (FOV / 2.0).tan() / aspect.min(1.0);
             let delta = response.drag_delta();
-            let (scroll, pinch) = ui.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
-            let zooming = response.hovered() && (scroll != 0.0 || pinch != 1.0);
-            if response.dragged() || zooming {
-                self.anim = None; // the user takes over from wherever the transition is
+            // Like Blender: a trackpad's two-finger scroll orbits, a mouse wheel zooms, pinch zooms. winit reports
+            // wheel notches as line deltas and trackpads as pixel (point) deltas. egui smooths both into
+            // smooth_scroll_delta (and turns Ctrl+scroll into zoom_delta), so remember which kind the latest
+            // event was and route the smoothed delta, which keeps egui's wheel smoothing and kinetic scrolling.
+            let (scroll, mut pinch, lifted) = ui.input(|i| {
+                let mut lifted = false; // a trackpad scroll ended (fingers lifted) this frame
+                for e in &i.events {
+                    if let egui::Event::MouseWheel { unit, phase, .. } = e {
+                        self.trackpad_scroll = *unit == egui::MouseWheelUnit::Point;
+                        lifted = self.trackpad_scroll && *phase == egui::TouchPhase::End;
+                    }
+                }
+                (i.smooth_scroll_delta, i.zoom_delta(), lifted)
+            });
+            pinch *= self.gestures.as_ref().map_or(1.0, |g| g.take_zoom());
+            let hovered = response.hovered();
+            let (orbit_scroll, zoom_scroll) = match hovered {
+                false => (egui::Vec2::ZERO, 0.0),
+                true if self.trackpad_scroll => (scroll, 0.0),
+                true => (egui::Vec2::ZERO, scroll.y),
+            };
+            let zooming = hovered && (zoom_scroll != 0.0 || pinch != 1.0);
+            // Pressing in the view catches it (coasting or a spring to a view); a drag then takes over from there.
+            if hovered && ui.input(|i| i.pointer.any_pressed()) {
+                self.catch();
+            }
+            // Fingers touching down on the touchpad catch the inertia, as they stop kinetic scrolling elsewhere.
+            // Springs to a view keep going: only coasting is caught.
+            if self.gestures.as_ref().is_some_and(|g| g.take_touched()) && self.motion == Motion::Free {
+                self.catch();
+            }
+            // A scroll delta is how far the content should move, the same sense as a drag, so the model follows
+            // the fingers (with natural scrolling; the compositor's setting decides the direction, as in Blender).
+            if orbit_scroll != egui::Vec2::ZERO {
+                let d = -orbit_scroll * ORBIT_PER_POINT;
+                self.orbit_by(Input::Scroll, d.x, d.y, now);
+            }
+            if lifted {
+                self.release(Input::Scroll, now);
             }
             if response.dragged_by(egui::PointerButton::Primary) {
-                // Turntable orbit: yaw around world Z, pitch around the camera's right axis.
-                self.view.rot = Quat::from_rotation_z(-delta.x * 0.008) * self.view.rot * Quat::from_rotation_x(-delta.y * 0.008);
-            } else if response.dragged_by(egui::PointerButton::Secondary) || response.dragged_by(egui::PointerButton::Middle) {
-                self.view.offset -= self.view.rot * Vec3::new(delta.x, -delta.y, 0.0) * 2.0 * h / rect.height();
+                if delta != egui::Vec2::ZERO {
+                    let d = -delta * ORBIT_PER_POINT;
+                    self.orbit_by(Input::Drag, d.x, d.y, now);
+                }
+            } else {
+                self.release(Input::Drag, now); // a fling: let go while moving and it coasts
             }
+            if response.dragged_by(egui::PointerButton::Secondary) || response.dragged_by(egui::PointerButton::Middle) {
+                let pan = self.view.rot() * Vec3::new(delta.x, -delta.y, 0.0) * 2.0 * h / rect.height();
+                self.view.offset -= pan;
+                // A running spring (e.g. from the catch on press) keeps turning; its target moves with the pan.
+                if let Motion::Spring(to) = &mut self.motion {
+                    to.offset -= pan;
+                }
+            }
+
+            // Integrate the free and spring motion over the real time since the previous frame.
+            // Only time spent in continuous motion counts: starting from rest (frames are on demand, so the previous
+            // frame may be seconds old) the first step is zero, or a spring would finish in one frame.
+            let dt = if self.animating { (now - self.last_frame) as f32 } else { 0.0 };
+            self.last_frame = now;
+            match self.motion {
+                Motion::Free if self.omega != egui::Vec2::ZERO => {
+                    // Exponential decay: over dt the angles move by rate * (1 - e^(-c dt)) / c.
+                    let decay = (-MOMENTUM_DECAY * dt).exp();
+                    self.view = self.view.with_angles(self.view.angles() + self.omega * ((1.0 - decay) / MOMENTUM_DECAY));
+                    self.omega *= decay;
+                    if self.omega.length() < MOMENTUM_MIN {
+                        self.omega = egui::Vec2::ZERO;
+                    }
+                    ui.ctx().request_repaint();
+                }
+                Motion::Spring(to) => {
+                    // Each angle springs separately, the shortest way round; their rates are omega.
+                    let err = self.view.angles() - to.angles();
+                    let (x, w) = spring_step(egui::vec2(wrap_angle(err.x), wrap_angle(err.y)), self.omega, VIEW_DAMPING, dt);
+                    let (o, v) = spring_step(self.view.offset - to.offset, self.offset_vel, VIEW_DAMPING, dt);
+                    let eps = self.radius.max(1e-6);
+                    if x.length() < 1e-4 && w.length() < 1e-3 && o.length() < 1e-4 * eps && v.length() < 1e-3 * eps {
+                        // Land exactly on the target, so view buttons compare equal.
+                        self.view = View { ortho: self.view.ortho, ..to };
+                        (self.motion, self.omega, self.offset_vel) = (Motion::Free, egui::Vec2::ZERO, Vec3::ZERO);
+                    } else {
+                        self.view = self.view.with_angles(to.angles() + x);
+                        self.view.offset = to.offset + o;
+                        (self.omega, self.offset_vel) = (w, v);
+                    }
+                    ui.ctx().request_repaint();
+                }
+                _ => {}
+            }
+            // The projection blend uses the same spring, so it stays smooth when toggled mid-transition.
+            let goal_mix = self.view.ortho as i32 as f32;
+            if self.ortho_mix != goal_mix || self.ortho_vel != 0.0 {
+                let (m, v) = spring_step(self.ortho_mix - goal_mix, self.ortho_vel, VIEW_DAMPING, dt);
+                if m.abs() < 1e-4 && v.abs() < 1e-3 {
+                    (self.ortho_mix, self.ortho_vel) = (goal_mix, 0.0);
+                } else {
+                    (self.ortho_mix, self.ortho_vel) = (goal_mix + m, v);
+                    ui.ctx().request_repaint();
+                }
+            }
+            self.animating = matches!(self.motion, Motion::Spring(_) | Motion::Held(Input::Keys))
+                || (self.motion == Motion::Free && self.omega != egui::Vec2::ZERO)
+                || self.ortho_mix != goal_mix;
             if zooming {
-                self.dist *= (-scroll * 0.003).exp() / pinch;
+                self.dist *= (-zoom_scroll * 0.003).exp() / pinch;
             }
 
             // Projection blend as a dolly zoom: the field of view shrinks towards zero while the eye backs off
             // so the visible height at the target stays h; at (nearly) zero it becomes a true orthographic view.
-            let (rot, target, dist) = (self.view.rot, self.center + self.view.offset, self.dist);
-            let half_fov = (h / dist).atan() * (1.0 - smoothstep(self.ortho_mix));
+            let (rot, target, dist) = (self.view.rot(), self.center + self.view.offset, self.dist);
+            let half_fov = (h / dist).atan() * (1.0 - self.ortho_mix.min(1.0));
             let (eye_dist, proj) = if half_fov < 1e-3 {
                 let far = dist + self.radius * 10.0;
-                (dist, opengl::orthographic(-h * aspect, h * aspect, -h, h, -far, far))
+                (dist, directx::orthographic(-h * aspect, h * aspect, -h, h, -far, far))
             } else {
-                // Near/far planes stay at the same world positions as in the plain perspective view.
+                // Near/far planes stay at the same world positions as in the plain perspective view. During the
+                // bounce past perspective the eye is closer than dist, so keep the near plane in front of it.
                 let eye_dist = h / half_fov.tan();
                 let back = eye_dist - dist;
-                (eye_dist, opengl::perspective(2.0 * half_fov, aspect, back + dist * 0.01, back + dist + self.radius * 10.0))
+                (eye_dist, directx::perspective(2.0 * half_fov, aspect, (back + dist * 0.01).max(dist * 1e-3), back + dist + self.radius * 10.0))
             };
             let view = look_at_mat4(target + rot * Vec3::Z * eye_dist, target, rot * Vec3::Y);
             let mvp = proj * view;
             let light = rot * Vec3::new(0.3, 0.5, 1.0).normalize();
             // Direction colors share lightness and chroma and differ only in OKLCH hue, 60° apart
             // (order +X red, +Y green, +Z blue, -X cyan, -Y magenta, -Z yellow); passed to the shader as Oklab.
-            let labs: Vec<f32> = [29.0, 149.0, 269.0, 209.0, 329.0, 89.0]
-                .into_iter()
-                .flat_map(|hue| {
-                    let lab: Oklab = Oklch::new(self.lightness, self.chroma, hue).into_color();
-                    [lab.l, lab.a, lab.b]
-                })
-                .collect();
-            let (g, tri_count, peels) = (self.gl, self.tri_count, self.peels);
-            let ssaa = self.ssaa;
-            let (shadow, alpha) = (self.shadow, self.opacity);
-            let (show_axes, show_mesh) = (self.show_axes, self.show_mesh);
-            ui.painter().add(egui::PaintCallback {
-                rect,
-                callback: std::sync::Arc::new(egui_glow::CallbackFn::new(move |info, painter| unsafe {
-                    let gl = painter.gl();
-                    let vp = info.viewport_in_pixels();
-                    // (Re)size offscreen targets to the supersampled canvas every frame (frames only happen on input).
-                    // Supersampling factor for this frame, reduced if the targets would exceed the texture size limit.
-                    let ss = (1..=ssaa).rev().find(|s| vp.width_px.max(vp.height_px) * s <= g.max_tex).unwrap_or(1);
-                    let (w, h) = (vp.width_px * ss, vp.height_px * ss);
-                    for (tex, internal, format, ty) in [
-                        (g.layer, glow::RGBA8, glow::RGBA, glow::UNSIGNED_BYTE),
-                        (g.accum, glow::RGBA8, glow::RGBA, glow::UNSIGNED_BYTE),
-                        (g.depth[0], glow::DEPTH_COMPONENT32F, glow::DEPTH_COMPONENT, glow::FLOAT),
-                        (g.depth[1], glow::DEPTH_COMPONENT32F, glow::DEPTH_COMPONENT, glow::FLOAT),
-                    ] {
-                        gl.bind_texture(glow::TEXTURE_2D, Some(tex));
-                        gl.tex_image_2d(glow::TEXTURE_2D, 0, internal as i32, w, h, 0, format, ty, glow::PixelUnpackData::Slice(None));
-                    }
-                    gl.disable(glow::SCISSOR_TEST);
-                    gl.enable(glow::DEPTH_CLAMP); // don't clip the "infinite" axes at the near/far planes
-                    gl.viewport(0, 0, w, h);
-                    // Layer -> accum compositing is a 1:1 copy at the supersampled size.
-                    gl.use_program(Some(g.composite));
-                    gl.uniform_1_i32(gl.get_uniform_location(g.composite, "u_scale").as_ref(), 1);
-                    gl.uniform_2_i32(gl.get_uniform_location(g.composite, "u_origin").as_ref(), 0, 0);
-                    gl.bind_framebuffer(glow::FRAMEBUFFER, Some(g.accum_fbo));
-                    gl.clear_color(0.0, 0.0, 0.0, 0.0);
-                    gl.clear(glow::COLOR_BUFFER_BIT);
-                    gl.bind_vertex_array(Some(g.vao));
-                    // Front-to-back depth peeling: pass i renders the nearest surface strictly behind layer i-1
-                    // (whose depth is in depth[(i+1) % 2]), then composites it *under* the accumulated layers.
-                    for i in 0..peels {
-                        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(g.layer_fbo));
-                        gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::DEPTH_ATTACHMENT, glow::TEXTURE_2D, Some(g.depth[i as usize % 2]), 0);
-                        gl.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
-                        gl.disable(glow::BLEND);
-                        gl.enable(glow::DEPTH_TEST);
-                        gl.use_program(Some(g.scene));
-                        gl.uniform_matrix_4_f32_slice(gl.get_uniform_location(g.scene, "u_mvp").as_ref(), false, &mvp.to_cols_array());
-                        gl.uniform_3_f32_slice(gl.get_uniform_location(g.scene, "u_light").as_ref(), &light.to_array());
-                        gl.uniform_3_f32_slice(gl.get_uniform_location(g.scene, "u_lab").as_ref(), &labs);
-                        gl.uniform_1_f32(gl.get_uniform_location(g.scene, "u_shadow").as_ref(), shadow);
-                        gl.uniform_1_f32(gl.get_uniform_location(g.scene, "u_alpha").as_ref(), alpha);
-                        // Half the edge width in render-target pixels (each face draws its side of a shared edge); 0 = off.
-                        let mesh = if show_mesh { MESH_WIDTH / 2.0 * ss as f32 } else { 0.0 };
-                        gl.uniform_1_f32(gl.get_uniform_location(g.scene, "u_mesh").as_ref(), mesh);
-                        gl.uniform_1_i32(gl.get_uniform_location(g.scene, "u_peel").as_ref(), (i > 0) as i32);
-                        gl.bind_texture(glow::TEXTURE_2D, Some(g.depth[(i as usize + 1) % 2]));
-                        gl.draw_arrays(glow::TRIANGLES, 0, tri_count * 3);
-                        // Scale by the supersampling factor so the axes keep AXIS_WIDTH screen pixels after downsampling.
-                        if show_axes {
-                            gl.line_width((AXIS_WIDTH * ss as f32).min(g.max_line));
-                            gl.draw_arrays(glow::LINES, tri_count * 3, 6);
-                            gl.line_width(1.0);
-                        }
-
-                        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(g.accum_fbo));
-                        gl.disable(glow::DEPTH_TEST);
-                        gl.enable(glow::BLEND);
-                        gl.blend_func(glow::ONE_MINUS_DST_ALPHA, glow::ONE); // "under": acc += (1 - acc.a) * layer
-                        gl.use_program(Some(g.composite));
-                        gl.bind_texture(glow::TEXTURE_2D, Some(g.layer));
-                        gl.draw_arrays(glow::TRIANGLES, 0, 3);
-                    }
-                    // Downsample (ss×ss box filter of premultiplied color) and composite with premultiplied
-                    // "over" onto egui's framebuffer (the clear color: black in dark mode, white in light mode).
-                    gl.bind_framebuffer(glow::FRAMEBUFFER, painter.intermediate_fbo());
-                    gl.viewport(vp.left_px, vp.from_bottom_px, vp.width_px, vp.height_px);
-                    gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
-                    gl.uniform_1_i32(gl.get_uniform_location(g.composite, "u_scale").as_ref(), ss);
-                    gl.uniform_2_i32(gl.get_uniform_location(g.composite, "u_origin").as_ref(), vp.left_px, vp.from_bottom_px);
-                    gl.bind_texture(glow::TEXTURE_2D, Some(g.accum));
-                    gl.draw_arrays(glow::TRIANGLES, 0, 3);
-                    gl.disable(glow::DEPTH_CLAMP);
-                })),
+            let lab = [29.0, 149.0, 269.0, 209.0, 329.0, 89.0].map(|hue| {
+                let lab: Oklab = Oklch::new(self.lightness, self.chroma, hue).into_color();
+                [lab.l, lab.a, lab.b, 0.0]
             });
+            // Opacity of each axis from its angle to the view direction (lines: either end pointing at the camera).
+            let forward = rot * Vec3::Z;
+            let axis_fade = [0, 1, 2].map(|i| {
+                let deg = forward[i].abs().min(1.0).acos().to_degrees();
+                smoothstep(((deg - AXIS_HIDE_DEG) / (AXIS_SHOW_DEG - AXIS_HIDE_DEG)).clamp(0.0, 1.0))
+            });
+            let uniforms = render::Uniforms {
+                mvp: mvp.to_cols_array(),
+                lab,
+                light: light.to_array(),
+                shadow: self.shadow,
+                viewport: [0.0; 2],
+                alpha: self.opacity,
+                mesh: 0.0,
+                axis: 0.0,
+                axis_fade,
+            };
+            let callback = render::Frame { rect, uniforms, msaa: self.msaa, peels: self.peels as u32, show_axes: self.show_axes, show_mesh: self.show_mesh };
+            ui.painter().add(egui_wgpu::Callback::new_paint_callback(rect, callback));
             // Min/max of the model along each axis: a dot on the axis line plus its coordinate, drawn over the 3D view.
             // Each label sits on the outer side of its dot along the axis on screen: the min label before the min dot
             // (towards -axis), the max label after the max dot (towards +axis).
@@ -490,8 +633,9 @@ impl eframe::App for App {
                 (clip.w > 0.0).then(|| rect.center() + egui::vec2(clip.x / clip.w * rect.width(), -clip.y / clip.w * rect.height()) / 2.0)
             };
             let font = egui::FontId::monospace(14.0);
-            for i in (0..3).filter(|_| self.show_dimensions) {
-                let color = self.axis_colors[2 * i];
+            // They belong to the axis, so they fade with it.
+            for i in (0..3).filter(|&i| self.show_dimensions && axis_fade[i] > 0.0) {
+                let color = self.axis_colors[2 * i].gamma_multiply(axis_fade[i]);
                 for (v, sign) in [(self.bounds[0][i], -1.0), (self.bounds[1][i], 1.0)] {
                     let p = Vec3::AXES[i] * v;
                     let Some(pos) = to_screen(p) else { continue };
@@ -518,10 +662,18 @@ impl eframe::App for App {
 }
 
 // Camera sits on axis i (positive or negative side) looking at the target; Z is up except for Z views, where Y is up.
+// As turntable angles: the camera's back direction is (sin yaw sin pitch, -cos yaw sin pitch, cos pitch).
 fn axis_view(i: usize, plus: bool) -> View {
-    let back = Vec3::AXES[i] * if plus { 1.0 } else { -1.0 };
-    let up = if i == 2 { Vec3::Y } else { Vec3::Z };
-    View { rot: Quat::from_mat3(&Mat3::from_cols(up.cross(back), up, back)), offset: Vec3::ZERO, ortho: true }
+    use std::f32::consts::{FRAC_PI_2, PI};
+    let (yaw, pitch) = match (i, plus) {
+        (0, true) => (FRAC_PI_2, FRAC_PI_2),
+        (0, false) => (-FRAC_PI_2, FRAC_PI_2),
+        (1, true) => (PI, FRAC_PI_2),
+        (1, false) => (0.0, FRAC_PI_2),
+        (_, true) => (0.0, 0.0),
+        (_, false) => (PI, PI),
+    };
+    View { yaw, pitch, offset: Vec3::ZERO, ortho: true }
 }
 
 // Opaque axis direction colors (gamma-encoded sRGB) in the order +X -X +Y -Y +Z -Z: OKLCH lightness 0.6,
@@ -539,12 +691,8 @@ fn axis_colors() -> [[f32; 3]; 6] {
 // screen. Perspective, centered on the model.
 fn home_view(plus: bool) -> View {
     use std::f32::consts::FRAC_PI_4;
-    let rot = if plus {
-        Quat::from_rotation_z(3.0 * FRAC_PI_4) * Quat::from_rotation_x(FRAC_PI_4)
-    } else {
-        Quat::from_rotation_z(-FRAC_PI_4) * Quat::from_rotation_x(3.0 * FRAC_PI_4)
-    };
-    View { rot, offset: Vec3::ZERO, ortho: false }
+    let (yaw, pitch) = if plus { (3.0 * FRAC_PI_4, FRAC_PI_4) } else { (-FRAC_PI_4, 3.0 * FRAC_PI_4) };
+    View { yaw, pitch, offset: Vec3::ZERO, ortho: false }
 }
 
 // Settings panel in the "inset grouped" style: each group is a small heading above a rounded inset box whose
@@ -627,10 +775,11 @@ fn thousands(n: u64) -> String {
     out
 }
 
-// A loaded model: flat-shaded vertex buffer (position, normal, color per vertex; 3 floats each) with the
-// axis lines appended after the triangles, plus the framing derived from it.
+// A loaded model: flat-shaded vertex buffer (position and normal per vertex; 3 floats each), the axis line
+// instances (both ends and the color; 3 floats each), plus the framing derived from it.
 struct Mesh {
     data: Vec<f32>,
+    axes: Vec<f32>,
     tri_count: i32,
     bounds: [Vec3; 2], // model min/max (without the origin)
     center: Vec3,
@@ -670,28 +819,19 @@ fn load(path: &std::path::Path) -> Result<Mesh, String> {
             let normal = (b - a).cross(c - a).normalize_or_zero();
             for p in [a, b, c] {
                 (lo, hi) = (lo.min(p), hi.max(p));
-                data.extend(p.to_array().into_iter().chain(normal.to_array()).chain([0.0; 3]));
+                data.extend(p.to_array().into_iter().chain(normal.to_array()));
             }
         }
     }
-    let tri_count = (data.len() / 27) as i32;
+    let tri_count = (data.len() / 18) as i32;
     // Camera framing covers the model and the origin.
     let (center, radius) = ((lo.min(Vec3::ZERO) + hi.max(Vec3::ZERO)) / 2.0, (hi.max(Vec3::ZERO) - lo.min(Vec3::ZERO)).length() / 2.0);
-    // Effectively infinite axis lines through the origin; zero normal marks them unlit.
+    // Effectively infinite axis lines through the origin.
     let axis_colors = axis_colors();
-    for i in 0..3 {
-        for end in [-1e4, 1e4] {
-            data.extend((Vec3::AXES[i] * radius * end).to_array().into_iter().chain([0.0; 3]).chain(axis_colors[2 * i]));
-        }
-    }
-    Ok(Mesh { data, tri_count, bounds: [lo, hi], center, radius })
-}
-
-unsafe fn upload(gl: &glow::Context, vbo: glow::Buffer, data: &[f32]) {
-    unsafe {
-        gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
-        gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, &data.iter().flat_map(|f| f.to_ne_bytes()).collect::<Vec<u8>>(), glow::STATIC_DRAW);
-    }
+    let axes = (0..3)
+        .flat_map(|i| [-1e4, 1e4].map(|end| Vec3::AXES[i] * radius * end).into_iter().flat_map(|p| p.to_array()).chain(axis_colors[2 * i]))
+        .collect();
+    Ok(Mesh { data, axes, tri_count, bounds: [lo, hi], center, radius })
 }
 
 fn main() {
@@ -706,93 +846,14 @@ fn main() {
 
     eframe::run_native(
         "3MF viewer",
-        eframe::NativeOptions::default(),
-        Box::new(move |cc| unsafe {
+        eframe::NativeOptions { wgpu_options: render::wgpu_options(), ..Default::default() },
+        Box::new(move |cc| {
             // Monospaced text everywhere in the UI.
             cc.egui_ctx.all_styles_mut(|s| s.override_text_style = Some(egui::TextStyle::Monospace));
-            let gl = cc.gl.as_ref().unwrap();
-            let compile = |vertex: &str, fragment: &str| {
-                let program = gl.create_program().unwrap();
-                for (kind, src) in [(glow::VERTEX_SHADER, vertex), (glow::FRAGMENT_SHADER, fragment)] {
-                    let shader = gl.create_shader(kind).unwrap();
-                    gl.shader_source(shader, &format!("#version 330 core\n{src}"));
-                    gl.compile_shader(shader);
-                    assert!(gl.get_shader_compile_status(shader), "{}", gl.get_shader_info_log(shader));
-                    gl.attach_shader(program, shader);
-                }
-                gl.link_program(program);
-                assert!(gl.get_program_link_status(program), "{}", gl.get_program_info_log(program));
-                program
-            };
-            let scene = compile(
-                "layout(location=0) in vec3 p; layout(location=1) in vec3 n; layout(location=2) in vec3 c;
-                    uniform mat4 u_mvp; out vec3 v_n; out vec3 v_c; out vec3 v_bary;
-                    void main() {
-                        gl_Position = u_mvp * vec4(p, 1.0); v_n = n; v_c = c;
-                        // Barycentric coordinates for the wireframe: triangles are unindexed, so the corner is the vertex index mod 3.
-                        v_bary = vec3(equal(ivec3(gl_VertexID % 3), ivec3(0, 1, 2)));
-                    }",
-                // Peeling: discard everything at or in front of the previous layer's depth.
-                // Model faces: blend the direction colors in Oklab by the squared normal components (they sum to 1),
-                // shade by scaling the Oklab color, then convert Oklab -> linear sRGB -> sRGB, premultiplied by u_alpha.
-                // Zero normal = opaque unlit axis line. Mesh: fragments within u_mesh pixels of a triangle edge
-                // (distance from the barycentric coordinates' screen-space gradient) blend to opaque white, antialiased.
-                "in vec3 v_n; in vec3 v_c; in vec3 v_bary; uniform vec3 u_light; uniform vec3 u_lab[6]; uniform float u_shadow;
-                    uniform float u_alpha; uniform float u_mesh; uniform bool u_peel; uniform sampler2D u_prev; out vec4 color;
-                    void main() {
-                        vec3 edge_px = v_bary / fwidth(v_bary); // before any discard/return: derivatives need uniform control flow
-                        if (u_peel && gl_FragCoord.z <= texelFetch(u_prev, ivec2(gl_FragCoord.xy), 0).r) discard;
-                        gl_FragDepth = gl_FragCoord.z; // store exactly the value compared above (the fixed-function depth may differ)
-                        if (length(v_n) == 0.0) { color = vec4(v_c, 1.0); return; }
-                        vec3 n = normalize(v_n), w = n * n;
-                        vec3 lab = w.x * (n.x > 0.0 ? u_lab[0] : u_lab[3]) + w.y * (n.y > 0.0 ? u_lab[1] : u_lab[4]) + w.z * (n.z > 0.0 ? u_lab[2] : u_lab[5]);
-                        lab *= mix(1.0, abs(dot(n, u_light)), u_shadow); // u_shadow = 0 shows the unshaded colors
-                        vec3 lms = mat3(1.0, 1.0, 1.0, 0.3963377774, -0.1055613458, -0.0894841775, 0.2158037573, -0.0638541728, -1.2914855480) * lab;
-                        vec3 rgb = mat3(4.0767416621, -1.2684380046, -0.0041960863, -3.3077115913, 2.6097574011, -0.7034186147, 0.2309699292, -0.3413193965, 1.7076147010) * (lms * lms * lms);
-                        rgb = clamp(rgb, 0.0, 1.0);
-                        color = vec4(mix(rgb * 12.92, 1.055 * pow(rgb, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, rgb)) * u_alpha, u_alpha);
-                        if (u_mesh > 0.0) color = mix(color, vec4(1.0), clamp(u_mesh + 0.5 - min(edge_px.x, min(edge_px.y, edge_px.z)), 0.0, 1.0));
-                    }",
-            );
-            // Full-screen triangle; each output pixel averages the u_scale×u_scale texel block it covers
-            // (u_scale = 1 is a 1:1 copy). u_origin is the viewport's lower-left corner in window pixels.
-            let composite = compile(
-                "void main() { gl_Position = vec4(vec2(gl_VertexID & 1, gl_VertexID >> 1) * 4.0 - 1.0, 0.0, 1.0); }",
-                "uniform sampler2D u_tex; uniform int u_scale; uniform ivec2 u_origin; out vec4 color;
-                    void main() {
-                        ivec2 base = (ivec2(gl_FragCoord.xy) - u_origin) * u_scale;
-                        vec4 sum = vec4(0.0);
-                        for (int y = 0; y < u_scale; y++)
-                            for (int x = 0; x < u_scale; x++) sum += texelFetch(u_tex, base + ivec2(x, y), 0);
-                        color = sum / float(u_scale * u_scale);
-                    }",
-            );
-            let vao = gl.create_vertex_array().unwrap();
-            gl.bind_vertex_array(Some(vao));
-            let vbo = gl.create_buffer().unwrap();
-            upload(gl, vbo, &mesh.data);
-            for i in 0..3 {
-                gl.enable_vertex_attrib_array(i);
-                gl.vertex_attrib_pointer_f32(i, 3, glow::FLOAT, false, 36, i as i32 * 12);
-            }
-            gl.bind_vertex_array(None);
-            let [layer, accum, depth0, depth1] = [(); 4].map(|_| {
-                let tex = gl.create_texture().unwrap();
-                gl.bind_texture(glow::TEXTURE_2D, Some(tex));
-                gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::NEAREST as i32); // no mipmaps
-                tex
-            });
-            let [layer_fbo, accum_fbo] = [layer, accum].map(|tex| {
-                let fbo = gl.create_framebuffer().unwrap();
-                gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
-                gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(tex), 0);
-                fbo
-            });
-            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
-            let max_tex = gl.get_parameter_i32(glow::MAX_TEXTURE_SIZE);
-            let mut line_range = [1.0f32; 2];
-            gl.get_parameter_f32_slice(glow::ALIASED_LINE_WIDTH_RANGE, &mut line_range);
-            let gl = Gl { scene, composite, vao, layer_fbo, accum_fbo, layer, accum, depth: [depth0, depth1], vbo, max_tex, max_line: line_range[1] };
+            let rs = cc.wgpu_render_state.as_ref().unwrap();
+            let renderer = Renderer::new(rs, &mesh.data, &mesh.axes);
+            let msaa_supported = renderer.msaa_supported;
+            rs.renderer.write().callback_resources.insert(renderer);
             egui_extras::install_image_loaders(&cc.egui_ctx);
             // Live reload: the debouncer coalesces bursts of events (a save is several writes) and calls back on its
             // own thread, which parses the file there and hands the result to the UI thread. eframe only paints on
@@ -815,11 +876,43 @@ fn main() {
             .unwrap();
             watcher.watcher().watch(&dir, RecursiveMode::NonRecursive).unwrap();
             let dist = radius / (FOV / 2.0).tan() * 1.1; // frames the model and origin
-            Ok(Box::new(App { gl, tri_count, center, radius, bounds, _watcher: watcher, reload, view: home_view(true), dist, anim: None, ortho_mix: 0.0, icons: Icons::new(), axis_colors: axis_colors.map(|c| {
+            let gestures = cc.display_handle().ok().and_then(|h| gestures::start(h.as_raw(), cc.egui_ctx.clone()));
+            Ok(Box::new(App { tri_count, center, radius, bounds, _watcher: watcher, reload, view: home_view(true), dist, motion: Motion::Free, omega: egui::Vec2::ZERO, offset_vel: Vec3::ZERO, last_frame: 0.0, animating: false, ortho_mix: 0.0, ortho_vel: 0.0, icons: Icons::new(), axis_colors: axis_colors.map(|c| {
                 let [r, g, b] = c.map(|v| (v * 255.0).round() as u8);
                 egui::Color32::from_rgb(r, g, b)
-            }), plus: [true; 3], home_plus: true, lightness: 0.7, shadow: 0.7, chroma: 0.15, opacity: 0.65, show_axes: true, show_mesh: false, show_dimensions: false, peels: 4, fps: None, fps_start: 0.0, fps_worst_dt: 0.0, pointer_down: false, arrow_start: [None; 4], ssaa: 2 }))
+            }), plus: [true; 3], home_plus: true, lightness: 0.7, shadow: 0.7, chroma: 0.15, opacity: 0.65, show_axes: true, show_mesh: false, show_dimensions: false, peels: 4, fps: None, fps_start: 0.0, fps_worst_dt: 0.0, pointer_down: false, arrow_start: [None; 4], msaa: msaa_supported, msaa_supported, gestures, trackpad_scroll: false, input_rate: egui::Vec2::ZERO, last_input: f64::NEG_INFINITY }))
         }),
     )
     .unwrap();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use glam::Mat3;
+
+    // The turntable angles of the axis views give the same camera as the original look-from-axis construction.
+    #[test]
+    fn axis_views_match_look_from_axis() {
+        for i in 0..3 {
+            for plus in [true, false] {
+                let back = Vec3::AXES[i] * if plus { 1.0 } else { -1.0 };
+                let up = if i == 2 { Vec3::Y } else { Vec3::Z };
+                let expected = Mat3::from_cols(up.cross(back), up, back);
+                let got = Mat3::from_quat(axis_view(i, plus).rot());
+                assert!((got - expected).to_cols_array().iter().all(|d| d.abs() < 1e-6), "axis {i} plus {plus}");
+            }
+        }
+    }
+
+    #[test]
+    fn wrap_angle_range() {
+        use std::f32::consts::PI;
+        for a in [-7.0, -PI, -1.0, 0.0, 1.0, PI, 4.0, 10.0] {
+            let w = wrap_angle(a);
+            assert!(w > -PI && w <= PI, "{a} -> {w}");
+            let turns = (w - a) / std::f32::consts::TAU;
+            assert!((turns - turns.round()).abs() < 1e-5, "{a} -> {w} is not a whole number of turns away");
+        }
+    }
 }
