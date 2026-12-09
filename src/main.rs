@@ -2,11 +2,17 @@ mod gestures;
 mod render;
 
 use eframe::{egui, egui_wgpu};
-use render::Renderer;
+use glam::{
+    Quat, Vec3,
+    camera::rh::{proj::directx, view::look_at_mat4},
+};
+use notify_debouncer_mini::{
+    DebounceEventResult, DebouncedEventBatch, Debouncer, new_debouncer,
+    notify::{RecommendedWatcher, RecursiveMode},
+};
 use palette::{IntoColor, Oklab, Oklch, Srgb};
-use glam::{Quat, Vec3, camera::rh::{proj::directx, view::look_at_mat4}};
-use notify_debouncer_mini::{DebounceEventResult, DebouncedEventBatch, Debouncer, new_debouncer, notify::{RecommendedWatcher, RecursiveMode}};
 use raw_window_handle::HasDisplayHandle;
+use render::Renderer;
 use std::io::Read;
 
 const FOV: f32 = 0.5; // vertical field of view in radians; ortho uses the same visible height at the target
@@ -58,7 +64,11 @@ impl View {
     }
 
     fn with_angles(self, a: egui::Vec2) -> View {
-        View { yaw: wrap_angle(a.x), pitch: wrap_angle(a.y), ..self }
+        View {
+            yaw: wrap_angle(a.x),
+            pitch: wrap_angle(a.y),
+            ..self
+        }
     }
 }
 
@@ -73,9 +83,9 @@ fn wrap_angle(a: f32) -> f32 {
 // handing over between inputs, coasting and springs never makes the rotation speed jump.
 #[derive(Clone, Copy, PartialEq)]
 enum Motion {
-    Free,          // coasting on omega with exponential decay (at rest when omega is zero)
-    Held(Input),   // the user rotates directly; omega follows the measured input velocity
-    Spring(View),  // critically damped spring to a view, starting from the current omega
+    Free,         // coasting on omega with exponential decay (at rest when omega is zero)
+    Held(Input),  // the user rotates directly; omega follows the measured input velocity
+    Spring(View), // critically damped spring to a view, starting from the current omega
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -89,7 +99,10 @@ enum Input {
 // velocity v. Closed form, so the motion is the same at any frame rate.
 fn spring_step<T>(x: T, v: T, zeta: f32, dt: f32) -> (T, T)
 where
-    T: Copy + std::ops::Add<Output = T> + std::ops::Sub<Output = T> + std::ops::Mul<f32, Output = T>,
+    T: Copy
+        + std::ops::Add<Output = T>
+        + std::ops::Sub<Output = T>
+        + std::ops::Mul<f32, Output = T>,
 {
     let k = SPRING_K;
     let e = (-zeta * k * dt).exp();
@@ -114,7 +127,7 @@ struct App {
     tri_count: i32,
     center: Vec3,
     radius: f32,
-    bounds: [Vec3; 2], // model min/max (without the origin)
+    bounds: [Vec3; 2],                       // model min/max (without the origin)
     _watcher: Debouncer<RecommendedWatcher>, // kept alive: dropping it stops watching
     reload: std::sync::mpsc::Receiver<Result<Mesh, String>>, // models loaded by the watcher thread
     // Camera: eye = center + view.offset + view.rot() * z * dist. view.ortho is the requested projection.
@@ -122,11 +135,11 @@ struct App {
     dist: f32,
     motion: Motion,
     omega: egui::Vec2, // angular velocity: (yaw, pitch) rates in rad/s
-    offset_vel: Vec3, // velocity of view.offset while a spring moves it
-    last_frame: f64,  // time of the previous frame, for integrating the motion
-    animating: bool,  // the previous frame was part of continuous motion (it asked for the next frame)
-    ortho_mix: f32,     // current projection, 0 = perspective .. 1 = orthographic; springs to view.ortho
-    ortho_vel: f32,     // rate of ortho_mix, per second
+    offset_vel: Vec3,  // velocity of view.offset while a spring moves it
+    last_frame: f64,   // time of the previous frame, for integrating the motion
+    animating: bool, // the previous frame was part of continuous motion (it asked for the next frame)
+    ortho_mix: f32, // current projection, 0 = perspective .. 1 = orthographic; springs to view.ortho
+    ortho_vel: f32, // rate of ortho_mix, per second
     icons: Icons,
     axis_colors: [egui::Color32; 6], // +X -X +Y -Y +Z -Z, see axis_colors()
     plus: [bool; 3],
@@ -139,12 +152,12 @@ struct App {
     show_mesh: bool,       // white triangle edges over the faces
     show_dimensions: bool, // min/max dots and coordinates on the axes
     peels: i32,
-    fps: Option<f32>,    // worst frame rate of the last completed FPS_WINDOW; None = no continuous frames in it
-    fps_start: f64,      // start of the current window
-    fps_worst_dt: f32,   // longest continuous frame interval in the current window (0 = none yet)
-    pointer_down: bool,  // a pointer button was held last frame (drags produce frames continuously)
+    fps: Option<f32>, // worst frame rate of the last completed FPS_WINDOW; None = no continuous frames in it
+    fps_start: f64,   // start of the current window
+    fps_worst_dt: f32, // longest continuous frame interval in the current window (0 = none yet)
+    pointer_down: bool, // a pointer button was held last frame (drags produce frames continuously)
     arrow_start: [Option<f64>; 4], // when each arrow key (left, right, up, down) went down; None = not held
-    msaa: bool,           // 4× multisampling of the 3D view (peeled per sample)
+    msaa: bool,                    // 4× multisampling of the 3D view (peeled per sample)
     msaa_supported: bool, // per-sample shading is available (not on the GL fallback), so MSAA can be offered
     gestures: Option<gestures::Gestures>, // Wayland trackpad pinch and hold (winit reports neither there)
     trackpad_scroll: bool, // the latest scroll came from a trackpad (pixel deltas): orbit instead of zoom
@@ -157,7 +170,7 @@ struct Icons {
     home: egui::Image<'static>,
     ortho: egui::Image<'static>,
     perspective: egui::Image<'static>,
-    eye: egui::Image<'static>, // display settings
+    eye: egui::Image<'static>,            // display settings
     axes: [[egui::Image<'static>; 2]; 3], // [axis][plus as usize]
 }
 
@@ -166,7 +179,10 @@ impl Icons {
         // The assets stroke with currentColor, which resvg renders black; draw them white so the button tint
         // (image_tint_follows_text_color) gives them the text color.
         fn load(name: &str, svg: &str) -> egui::Image<'static> {
-            egui::Image::from_bytes(format!("bytes://{name}.svg"), svg.replace("currentColor", "white").into_bytes())
+            egui::Image::from_bytes(
+                format!("bytes://{name}.svg"),
+                svg.replace("currentColor", "white").into_bytes(),
+            )
         }
         macro_rules! icon {
             ($name:literal) => {
@@ -190,20 +206,36 @@ impl Icons {
 // Fraction of a button-triggered camera transition (ANIM_SECS, smoothstep) towards `value`, as egui animation
 // state under `id`; used so highlights fade in step with the camera.
 fn animate(ui: &egui::Ui, id: egui::Id, value: bool) -> f32 {
-    ui.ctx().animate_bool_with_time_and_easing(id, value, ANIM_SECS as f32, smoothstep)
+    ui.ctx()
+        .animate_bool_with_time_and_easing(id, value, ANIM_SECS as f32, smoothstep)
 }
 
 // Icon button. The button is exactly the SVG's own size (rasterized at that size × pixels_per_point); the SVGs
 // include their padding, so the button adds none. The SVGs are drawn white: unselected, the icon is tinted
 // with the widget text color on the normal fill; selected, it is pure white on the highlight color. Selection
 // fades between the two like a camera transition.
-fn icon_button(ui: &mut egui::Ui, icon: &egui::Image<'static>, selected: bool, highlight: egui::Color32, hover: &str) -> egui::Response {
+fn icon_button(
+    ui: &mut egui::Ui,
+    icon: &egui::Image<'static>,
+    selected: bool,
+    highlight: egui::Color32,
+    hover: &str,
+) -> egui::Response {
     let id = ui.next_auto_id();
     let t = animate(ui, id.with("highlight"), selected);
     // Unselected look for the button's current hover/press state (from last frame's response, as egui does).
-    let visuals = ui.ctx().read_response(id).map_or(ui.visuals().widgets.inactive, |r| *ui.style().interact(&r));
-    let text = ui.visuals().override_text_color.unwrap_or(visuals.text_color());
-    let image = icon.clone().fit_to_original_size(1.0).tint(text.lerp_to_gamma(egui::Color32::WHITE, t));
+    let visuals = ui
+        .ctx()
+        .read_response(id)
+        .map_or(ui.visuals().widgets.inactive, |r| *ui.style().interact(&r));
+    let text = ui
+        .visuals()
+        .override_text_color
+        .unwrap_or(visuals.text_color());
+    let image = icon
+        .clone()
+        .fit_to_original_size(1.0)
+        .tint(text.lerp_to_gamma(egui::Color32::WHITE, t));
     let button = egui::Button::image(image)
         .image_tint_follows_text_color(false)
         .fill(visuals.weak_bg_fill.lerp_to_gamma(highlight, t))
@@ -220,14 +252,25 @@ impl App {
     // requested projection.
     fn goal(&self) -> View {
         match self.motion {
-            Motion::Spring(to) => View { ortho: self.view.ortho, ..to },
+            Motion::Spring(to) => View {
+                ortho: self.view.ortho,
+                ..to
+            },
             _ => self.view,
         }
     }
 
     // A button that moves the camera to `target`; highlighted while the goal is exactly that view.
     // Returns (active before the press, pressed by click or shortcut); a press animates to `target`.
-    fn view_button(&mut self, ui: &mut egui::Ui, icon: &egui::Image<'static>, highlight: egui::Color32, hover: &str, target: View, shortcut: bool) -> (bool, bool) {
+    fn view_button(
+        &mut self,
+        ui: &mut egui::Ui,
+        icon: &egui::Image<'static>,
+        highlight: egui::Color32,
+        hover: &str,
+        target: View,
+        shortcut: bool,
+    ) -> (bool, bool) {
         let active = self.goal() == target;
         let pressed = icon_button(ui, icon, active, highlight, hover).clicked() || shortcut;
         (active, pressed)
@@ -248,7 +291,9 @@ impl App {
     // An orbit step made directly by the user. The velocity comes from the real time between movements, low-pass
     // filtered with a time-based factor; after a pause the old velocity is stale, so it restarts from rest.
     fn orbit_by(&mut self, input: Input, yaw: f32, pitch: f32, now: f64) {
-        self.view = self.view.with_angles(self.view.angles() + egui::vec2(yaw, pitch));
+        self.view = self
+            .view
+            .with_angles(self.view.angles() + egui::vec2(yaw, pitch));
         let dt = (now - self.last_input) as f32;
         if dt > MOMENTUM_STALE as f32 {
             self.input_rate = egui::Vec2::ZERO;
@@ -273,7 +318,12 @@ impl App {
             }
         }
         let offset = self.view.offset + self.offset_vel / SPRING_K;
-        self.motion = Motion::Spring(View { offset, ..self.view.with_angles(self.view.angles() + self.omega / SPRING_K) });
+        self.motion = Motion::Spring(View {
+            offset,
+            ..self
+                .view
+                .with_angles(self.view.angles() + self.omega / SPRING_K)
+        });
     }
 
     // The user lets go: coast on the current velocity, unless the input had come to rest before release.
@@ -296,8 +346,13 @@ impl eframe::App for App {
                 Ok(mesh) => {
                     let rs = frame.wgpu_render_state().unwrap();
                     let mut egui_renderer = rs.renderer.write();
-                    egui_renderer.callback_resources.get_mut::<Renderer>().unwrap().upload(&rs.device, &mesh.data, &mesh.axes);
-                    (self.tri_count, self.bounds, self.center, self.radius) = (mesh.tri_count, mesh.bounds, mesh.center, mesh.radius);
+                    egui_renderer
+                        .callback_resources
+                        .get_mut::<Renderer>()
+                        .unwrap()
+                        .upload(&rs.device, &mesh.data, &mesh.axes);
+                    (self.tri_count, self.bounds, self.center, self.radius) =
+                        (mesh.tri_count, mesh.bounds, mesh.center, mesh.radius);
                 }
                 Err(e) => eprintln!("reload failed: {e}"),
             }
@@ -315,13 +370,17 @@ impl eframe::App for App {
             self.fps_start = now;
         } else if self.fps_worst_dt > 0.0 || self.fps.is_some() {
             // Wake up at the end of the window so the reading is published (or cleared) even if rendering stops.
-            ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(self.fps_start + FPS_WINDOW - now));
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_secs_f64(
+                    self.fps_start + FPS_WINDOW - now,
+                ));
         }
         self.pointer_down = ui.input(|i| i.pointer.any_down());
         // Keys 1-5 press the buttons in order (Reset, X, Y, Z, projection), unless a text field has focus.
         use egui::Key::*;
         let typing = ui.ctx().egui_wants_keyboard_input();
-        let shortcut = ui.input(|i| [Num1, Num2, Num3, Num4, Num5].map(|k| !typing && i.key_pressed(k)));
+        let shortcut =
+            ui.input(|i| [Num1, Num2, Num3, Num4, Num5].map(|k| !typing && i.key_pressed(k)));
         // Arrow keys orbit in the same directions as dragging the view: left/right yaw around world Z, up/down pitch
         // around the camera's right axis. A tap (released within HOLD_SECS) steps ARROW_STEP on key-up; steps are
         // added to the goal, so taps made during a transition accumulate instead of being lost. Holding longer
@@ -331,7 +390,10 @@ impl eframe::App for App {
         let mut wait: Option<f64> = None; // time until the earliest pending hold starts
         let mut hold_start = f64::INFINITY; // when the earliest current hold began orbiting
         ui.input(|i| {
-            for (j, k) in [ArrowLeft, ArrowRight, ArrowUp, ArrowDown].into_iter().enumerate() {
+            for (j, k) in [ArrowLeft, ArrowRight, ArrowUp, ArrowDown]
+                .into_iter()
+                .enumerate()
+            {
                 let start = &mut self.arrow_start[j];
                 if typing {
                     *start = None;
@@ -350,15 +412,25 @@ impl eframe::App for App {
                     hold[j] = true;
                     hold_start = hold_start.min(t0 + HOLD_SECS);
                 } else {
-                    wait = Some(wait.map_or(HOLD_SECS - (now - t0), |w| w.min(HOLD_SECS - (now - t0))));
+                    wait = Some(
+                        wait.map_or(HOLD_SECS - (now - t0), |w| w.min(HOLD_SECS - (now - t0))),
+                    );
                 }
             }
         });
-        let dir = |[left, right, up, down]: [bool; 4]| ((right as i32 - left as i32) as f32, (up as i32 - down as i32) as f32);
+        let dir = |[left, right, up, down]: [bool; 4]| {
+            (
+                (right as i32 - left as i32) as f32,
+                (up as i32 - down as i32) as f32,
+            )
+        };
         let (yaw, pitch) = dir(tap);
         if yaw != 0.0 || pitch != 0.0 {
             let goal = self.goal();
-            self.animate_to(goal.with_angles(goal.angles() + egui::vec2(-yaw, pitch) * ARROW_STEP), now);
+            self.animate_to(
+                goal.with_angles(goal.angles() + egui::vec2(-yaw, pitch) * ARROW_STEP),
+                now,
+            );
         }
         if hold.contains(&true) {
             // Orbit for the real time since the previous frame, but not from before the hold began.
@@ -373,98 +445,146 @@ impl eframe::App for App {
         } else {
             self.release(Input::Keys, now);
             if let Some(w) = wait {
-                ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(w));
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_secs_f64(w));
             }
         }
         // Buttons float on a higher layer, so they draw and take input above the full-window 3D view.
-        egui::Area::new("buttons".into()).fixed_pos(egui::pos2(8.0, 8.0)).show(ui.ctx(), |ui| {
-            ui.horizontal(|ui| {
-                // Like the axis buttons: pressing Reset while its view is active switches to the opposite side.
-                let hover = if self.home_plus { "Reset view, positive axes towards camera (1)" } else { "Reset view, positive axes away from camera (1)" };
-                let (active, pressed) = self.view_button(ui, &self.icons.home.clone(), HIGHLIGHT_GRAY, hover, home_view(self.home_plus), shortcut[0]);
-                if pressed {
-                    if active {
-                        self.home_plus = !self.home_plus;
-                    }
-                    self.animate_to(home_view(self.home_plus), now);
-                }
-
-                // Each axis button shows the side it last set (+ first); pressing it while that view is active
-                // switches to the opposite side.
-                for i in 0..3 {
-                    let icon = self.icons.axes[i][self.plus[i] as usize].clone();
-                    let hover = format!("View from {}{} ({})", if self.plus[i] { "+" } else { "-" }, ["X", "Y", "Z"][i], i + 2);
-                    // Switching sides fades the highlight between the + and - colors along with the camera.
-                    let minus = animate(ui, egui::Id::new(("axis side", i)), !self.plus[i]);
-                    let highlight = self.axis_colors[2 * i].lerp_to_gamma(self.axis_colors[2 * i + 1], minus);
-                    let (active, pressed) = self.view_button(ui, &icon, highlight, &hover, axis_view(i, self.plus[i]), shortcut[i + 1]);
+        egui::Area::new("buttons".into())
+            .fixed_pos(egui::pos2(8.0, 8.0))
+            .show(ui.ctx(), |ui| {
+                ui.horizontal(|ui| {
+                    // Like the axis buttons: pressing Reset while its view is active switches to the opposite side.
+                    let hover = if self.home_plus {
+                        "Reset view, positive axes towards camera (1)"
+                    } else {
+                        "Reset view, positive axes away from camera (1)"
+                    };
+                    let (active, pressed) = self.view_button(
+                        ui,
+                        &self.icons.home.clone(),
+                        HIGHLIGHT_GRAY,
+                        hover,
+                        home_view(self.home_plus),
+                        shortcut[0],
+                    );
                     if pressed {
                         if active {
-                            self.plus[i] = !self.plus[i];
+                            self.home_plus = !self.home_plus;
                         }
-                        self.animate_to(axis_view(i, self.plus[i]), now);
+                        self.animate_to(home_view(self.home_plus), now);
                     }
-                }
 
-                let (icon, hover) = if self.view.ortho { (&self.icons.ortho, "Orthographic (5)") } else { (&self.icons.perspective, "Perspective (5)") };
-                if icon_button(ui, icon, false, HIGHLIGHT_GRAY, hover).clicked() || shortcut[4] {
-                    self.view.ortho = !self.view.ortho;
-                }
-
-                let settings = egui::Id::new("settings");
-                let settings_open = egui::Popup::is_id_open(ui.ctx(), settings);
-                // While the panel is open, render continuously so its FPS reading measures real rendering speed
-                // (and setting changes can be judged by it), not just on-demand frames.
-                if settings_open {
-                    ui.ctx().request_repaint();
-                }
-                let response = icon_button(ui, &self.icons.eye, settings_open, HIGHLIGHT_GRAY, "Display settings");
-                egui::Popup::from_toggle_button_response(&response)
-                    .id(settings)
-                    .gap(8.0) // between the eye button's bottom and the panel
-                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-                    .show(|ui| {
-                        group(ui, "Objects", |g| {
-                            for (label, value) in [("Axes", &mut self.show_axes), ("Mesh", &mut self.show_mesh), ("Dimensions", &mut self.show_dimensions)] {
-                                g.row(label, |ui| {
-                                    ui.add(egui::Checkbox::without_text(value));
-                                });
+                    // Each axis button shows the side it last set (+ first); pressing it while that view is active
+                    // switches to the opposite side.
+                    for i in 0..3 {
+                        let icon = self.icons.axes[i][self.plus[i] as usize].clone();
+                        let hover = format!(
+                            "View from {}{} ({})",
+                            if self.plus[i] { "+" } else { "-" },
+                            ["X", "Y", "Z"][i],
+                            i + 2
+                        );
+                        // Switching sides fades the highlight between the + and - colors along with the camera.
+                        let minus = animate(ui, egui::Id::new(("axis side", i)), !self.plus[i]);
+                        let highlight = self.axis_colors[2 * i]
+                            .lerp_to_gamma(self.axis_colors[2 * i + 1], minus);
+                        let (active, pressed) = self.view_button(
+                            ui,
+                            &icon,
+                            highlight,
+                            &hover,
+                            axis_view(i, self.plus[i]),
+                            shortcut[i + 1],
+                        );
+                        if pressed {
+                            if active {
+                                self.plus[i] = !self.plus[i];
                             }
-                        });
-                        group(ui, "Color", |g| {
-                            g.row("Theme", |ui| {
-                                use egui::ThemePreference::*;
-                                let current = ui.ctx().options(|o| o.theme_preference);
-                                let mut theme = current;
-                                segmented(ui, &mut theme, [(System, "System"), (Dark, "Dark"), (Light, "Light")]);
-                                if theme != current {
-                                    ui.ctx().set_theme(theme);
+                            self.animate_to(axis_view(i, self.plus[i]), now);
+                        }
+                    }
+
+                    let (icon, hover) = if self.view.ortho {
+                        (&self.icons.ortho, "Orthographic (5)")
+                    } else {
+                        (&self.icons.perspective, "Perspective (5)")
+                    };
+                    if icon_button(ui, icon, false, HIGHLIGHT_GRAY, hover).clicked() || shortcut[4]
+                    {
+                        self.view.ortho = !self.view.ortho;
+                    }
+
+                    let settings = egui::Id::new("settings");
+                    let settings_open = egui::Popup::is_id_open(ui.ctx(), settings);
+                    // While the panel is open, render continuously so its FPS reading measures real rendering speed
+                    // (and setting changes can be judged by it), not just on-demand frames.
+                    if settings_open {
+                        ui.ctx().request_repaint();
+                    }
+                    let response = icon_button(
+                        ui,
+                        &self.icons.eye,
+                        settings_open,
+                        HIGHLIGHT_GRAY,
+                        "Display settings",
+                    );
+                    egui::Popup::from_toggle_button_response(&response)
+                        .id(settings)
+                        .gap(8.0) // between the eye button's bottom and the panel
+                        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                        .show(|ui| {
+                            group(ui, "Objects", |g| {
+                                for (label, value) in [
+                                    ("Axes", &mut self.show_axes),
+                                    ("Mesh", &mut self.show_mesh),
+                                    ("Dimensions", &mut self.show_dimensions),
+                                ] {
+                                    g.row(label, |ui| {
+                                        ui.add(egui::Checkbox::without_text(value));
+                                    });
                                 }
                             });
-                            g.row("Shadow", |ui| slider(ui, &mut self.shadow, 0.0..=1.0));
-                            g.row("Lightness", |ui| slider(ui, &mut self.lightness, 0.0..=1.0));
-                            g.row("Chroma", |ui| slider(ui, &mut self.chroma, 0.0..=0.37));
-                        });
-                        group(ui, "X-ray", |g| {
-                            g.row("Opacity", |ui| slider(ui, &mut self.opacity, 0.0..=1.0));
-                            g.row("Depth", |ui| slider(ui, &mut self.peels, 1..=64));
-                        });
-                        group(ui, "Rendering", |g| {
-                            if self.msaa_supported {
-                                g.row("MSAA", |ui| {
-                                    ui.add(egui::Checkbox::without_text(&mut self.msaa));
+                            group(ui, "Color", |g| {
+                                g.row("Theme", |ui| {
+                                    use egui::ThemePreference::*;
+                                    let current = ui.ctx().options(|o| o.theme_preference);
+                                    let mut theme = current;
+                                    segmented(
+                                        ui,
+                                        &mut theme,
+                                        [(System, "System"), (Dark, "Dark"), (Light, "Light")],
+                                    );
+                                    if theme != current {
+                                        ui.ctx().set_theme(theme);
+                                    }
                                 });
-                            }
-                            g.row("FPS", |ui| {
-                                ui.label(self.fps.map_or("idle".to_owned(), |f| format!("{f:.0}")));
+                                g.row("Shadow", |ui| slider(ui, &mut self.shadow, 0.0..=1.0));
+                                g.row("Lightness", |ui| slider(ui, &mut self.lightness, 0.0..=1.0));
+                                g.row("Chroma", |ui| slider(ui, &mut self.chroma, 0.0..=0.37));
                             });
-                            g.row("Triangles", |ui| {
-                                ui.label(thousands(self.tri_count as u64));
+                            group(ui, "X-ray", |g| {
+                                g.row("Opacity", |ui| slider(ui, &mut self.opacity, 0.0..=1.0));
+                                g.row("Depth", |ui| slider(ui, &mut self.peels, 1..=64));
+                            });
+                            group(ui, "Rendering", |g| {
+                                if self.msaa_supported {
+                                    g.row("MSAA", |ui| {
+                                        ui.add(egui::Checkbox::without_text(&mut self.msaa));
+                                    });
+                                }
+                                g.row("FPS", |ui| {
+                                    ui.label(
+                                        self.fps.map_or("idle".to_owned(), |f| format!("{f:.0}")),
+                                    );
+                                });
+                                g.row("Triangles", |ui| {
+                                    ui.label(thousands(self.tri_count as u64));
+                                });
                             });
                         });
-                    });
+                });
             });
-        });
         {
             let rect = ui.max_rect();
             let response = ui.allocate_rect(rect, egui::Sense::drag());
@@ -501,7 +621,9 @@ impl eframe::App for App {
             }
             // Fingers touching down on the touchpad catch the inertia, as they stop kinetic scrolling elsewhere.
             // Springs to a view keep going: only coasting is caught.
-            if self.gestures.as_ref().is_some_and(|g| g.take_touched()) && self.motion == Motion::Free {
+            if self.gestures.as_ref().is_some_and(|g| g.take_touched())
+                && self.motion == Motion::Free
+            {
                 self.catch();
             }
             // A scroll delta is how far the content should move, the same sense as a drag, so the model follows
@@ -521,8 +643,11 @@ impl eframe::App for App {
             } else {
                 self.release(Input::Drag, now); // a fling: let go while moving and it coasts
             }
-            if response.dragged_by(egui::PointerButton::Secondary) || response.dragged_by(egui::PointerButton::Middle) {
-                let pan = self.view.rot() * Vec3::new(delta.x, -delta.y, 0.0) * 2.0 * h / rect.height();
+            if response.dragged_by(egui::PointerButton::Secondary)
+                || response.dragged_by(egui::PointerButton::Middle)
+            {
+                let pan =
+                    self.view.rot() * Vec3::new(delta.x, -delta.y, 0.0) * 2.0 * h / rect.height();
                 self.view.offset -= pan;
                 // A running spring (e.g. from the catch on press) keeps turning; its target moves with the pan.
                 if let Motion::Spring(to) = &mut self.motion {
@@ -533,13 +658,19 @@ impl eframe::App for App {
             // Integrate the free and spring motion over the real time since the previous frame.
             // Only time spent in continuous motion counts: starting from rest (frames are on demand, so the previous
             // frame may be seconds old) the first step is zero, or a spring would finish in one frame.
-            let dt = if self.animating { (now - self.last_frame) as f32 } else { 0.0 };
+            let dt = if self.animating {
+                (now - self.last_frame) as f32
+            } else {
+                0.0
+            };
             self.last_frame = now;
             match self.motion {
                 Motion::Free if self.omega != egui::Vec2::ZERO => {
                     // Exponential decay: over dt the angles move by rate * (1 - e^(-c dt)) / c.
                     let decay = (-MOMENTUM_DECAY * dt).exp();
-                    self.view = self.view.with_angles(self.view.angles() + self.omega * ((1.0 - decay) / MOMENTUM_DECAY));
+                    self.view = self.view.with_angles(
+                        self.view.angles() + self.omega * ((1.0 - decay) / MOMENTUM_DECAY),
+                    );
                     self.omega *= decay;
                     if self.omega.length() < MOMENTUM_MIN {
                         self.omega = egui::Vec2::ZERO;
@@ -549,13 +680,31 @@ impl eframe::App for App {
                 Motion::Spring(to) => {
                     // Each angle springs separately, the shortest way round; their rates are omega.
                     let err = self.view.angles() - to.angles();
-                    let (x, w) = spring_step(egui::vec2(wrap_angle(err.x), wrap_angle(err.y)), self.omega, VIEW_DAMPING, dt);
-                    let (o, v) = spring_step(self.view.offset - to.offset, self.offset_vel, VIEW_DAMPING, dt);
+                    let (x, w) = spring_step(
+                        egui::vec2(wrap_angle(err.x), wrap_angle(err.y)),
+                        self.omega,
+                        VIEW_DAMPING,
+                        dt,
+                    );
+                    let (o, v) = spring_step(
+                        self.view.offset - to.offset,
+                        self.offset_vel,
+                        VIEW_DAMPING,
+                        dt,
+                    );
                     let eps = self.radius.max(1e-6);
-                    if x.length() < 1e-4 && w.length() < 1e-3 && o.length() < 1e-4 * eps && v.length() < 1e-3 * eps {
+                    if x.length() < 1e-4
+                        && w.length() < 1e-3
+                        && o.length() < 1e-4 * eps
+                        && v.length() < 1e-3 * eps
+                    {
                         // Land exactly on the target, so view buttons compare equal.
-                        self.view = View { ortho: self.view.ortho, ..to };
-                        (self.motion, self.omega, self.offset_vel) = (Motion::Free, egui::Vec2::ZERO, Vec3::ZERO);
+                        self.view = View {
+                            ortho: self.view.ortho,
+                            ..to
+                        };
+                        (self.motion, self.omega, self.offset_vel) =
+                            (Motion::Free, egui::Vec2::ZERO, Vec3::ZERO);
                     } else {
                         self.view = self.view.with_angles(to.angles() + x);
                         self.view.offset = to.offset + o;
@@ -568,7 +717,8 @@ impl eframe::App for App {
             // The projection blend uses the same spring, so it stays smooth when toggled mid-transition.
             let goal_mix = self.view.ortho as i32 as f32;
             if self.ortho_mix != goal_mix || self.ortho_vel != 0.0 {
-                let (m, v) = spring_step(self.ortho_mix - goal_mix, self.ortho_vel, VIEW_DAMPING, dt);
+                let (m, v) =
+                    spring_step(self.ortho_mix - goal_mix, self.ortho_vel, VIEW_DAMPING, dt);
                 if m.abs() < 1e-4 && v.abs() < 1e-3 {
                     (self.ortho_mix, self.ortho_vel) = (goal_mix, 0.0);
                 } else {
@@ -589,13 +739,24 @@ impl eframe::App for App {
             let half_fov = (h / dist).atan() * (1.0 - self.ortho_mix.min(1.0));
             let (eye_dist, proj) = if half_fov < 1e-3 {
                 let far = dist + self.radius * 10.0;
-                (dist, directx::orthographic(-h * aspect, h * aspect, -h, h, -far, far))
+                (
+                    dist,
+                    directx::orthographic(-h * aspect, h * aspect, -h, h, -far, far),
+                )
             } else {
                 // Near/far planes stay at the same world positions as in the plain perspective view. During the
                 // bounce past perspective the eye is closer than dist, so keep the near plane in front of it.
                 let eye_dist = h / half_fov.tan();
                 let back = eye_dist - dist;
-                (eye_dist, directx::perspective(2.0 * half_fov, aspect, (back + dist * 0.01).max(dist * 1e-3), back + dist + self.radius * 10.0))
+                (
+                    eye_dist,
+                    directx::perspective(
+                        2.0 * half_fov,
+                        aspect,
+                        (back + dist * 0.01).max(dist * 1e-3),
+                        back + dist + self.radius * 10.0,
+                    ),
+                )
             };
             let view = look_at_mat4(target + rot * Vec3::Z * eye_dist, target, rot * Vec3::Y);
             let mvp = proj * view;
@@ -610,7 +771,9 @@ impl eframe::App for App {
             let forward = rot * Vec3::Z;
             let axis_fade = [0, 1, 2].map(|i| {
                 let deg = forward[i].abs().min(1.0).acos().to_degrees();
-                smoothstep(((deg - AXIS_HIDE_DEG) / (AXIS_SHOW_DEG - AXIS_HIDE_DEG)).clamp(0.0, 1.0))
+                smoothstep(
+                    ((deg - AXIS_HIDE_DEG) / (AXIS_SHOW_DEG - AXIS_HIDE_DEG)).clamp(0.0, 1.0),
+                )
             });
             let uniforms = render::Uniforms {
                 mvp: mvp.to_cols_array(),
@@ -623,14 +786,28 @@ impl eframe::App for App {
                 axis: 0.0,
                 axis_fade,
             };
-            let callback = render::Frame { rect, uniforms, msaa: self.msaa, peels: self.peels as u32, show_axes: self.show_axes, show_mesh: self.show_mesh };
-            ui.painter().add(egui_wgpu::Callback::new_paint_callback(rect, callback));
+            let callback = render::Frame {
+                rect,
+                uniforms,
+                msaa: self.msaa,
+                peels: self.peels as u32,
+                show_axes: self.show_axes,
+                show_mesh: self.show_mesh,
+            };
+            ui.painter()
+                .add(egui_wgpu::Callback::new_paint_callback(rect, callback));
             // Min/max of the model along each axis: a dot on the axis line plus its coordinate, drawn over the 3D view.
             // Each label sits on the outer side of its dot along the axis on screen: the min label before the min dot
             // (towards -axis), the max label after the max dot (towards +axis).
             let to_screen = |p: Vec3| {
                 let clip = mvp * p.extend(1.0);
-                (clip.w > 0.0).then(|| rect.center() + egui::vec2(clip.x / clip.w * rect.width(), -clip.y / clip.w * rect.height()) / 2.0)
+                (clip.w > 0.0).then(|| {
+                    rect.center()
+                        + egui::vec2(
+                            clip.x / clip.w * rect.width(),
+                            -clip.y / clip.w * rect.height(),
+                        ) / 2.0
+                })
             };
             let font = egui::FontId::monospace(14.0);
             // They belong to the axis, so they fade with it.
@@ -645,11 +822,14 @@ impl eframe::App for App {
                         .map(|q| (q - pos) * sign)
                         .filter(|d| d.length() > 1e-3)
                         .map_or(egui::vec2(1.0, -1.0).normalized(), |d| d.normalized());
-                    let galley = ui.painter().layout_no_wrap(format!("{v:.2}"), font.clone(), color);
+                    let galley =
+                        ui.painter()
+                            .layout_no_wrap(format!("{v:.2}"), font.clone(), color);
                     let size = galley.size();
                     // Push the label's center out until its box clears the dot by 6px along dir.
                     let reach = 6.0 + (dir.x.abs() * size.x + dir.y.abs() * size.y) / 2.0;
-                    ui.painter().galley(pos + dir * reach - size / 2.0, galley, color);
+                    ui.painter()
+                        .galley(pos + dir * reach - size / 2.0, galley, color);
                 }
             }
         }
@@ -657,7 +837,11 @@ impl eframe::App for App {
 
     // 3D view background: black in dark mode, white in light mode (visuals of the resolved theme).
     fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
-        if visuals.dark_mode { [0.0, 0.0, 0.0, 1.0] } else { [1.0, 1.0, 1.0, 1.0] }
+        if visuals.dark_mode {
+            [0.0, 0.0, 0.0, 1.0]
+        } else {
+            [1.0, 1.0, 1.0, 1.0]
+        }
     }
 }
 
@@ -673,7 +857,12 @@ fn axis_view(i: usize, plus: bool) -> View {
         (_, true) => (0.0, 0.0),
         (_, false) => (PI, PI),
     };
-    View { yaw, pitch, offset: Vec3::ZERO, ortho: true }
+    View {
+        yaw,
+        pitch,
+        offset: Vec3::ZERO,
+        ortho: true,
+    }
 }
 
 // Opaque axis direction colors (gamma-encoded sRGB) in the order +X -X +Y -Y +Z -Z: OKLCH lightness 0.6,
@@ -691,8 +880,17 @@ fn axis_colors() -> [[f32; 3]; 6] {
 // screen. Perspective, centered on the model.
 fn home_view(plus: bool) -> View {
     use std::f32::consts::FRAC_PI_4;
-    let (yaw, pitch) = if plus { (3.0 * FRAC_PI_4, FRAC_PI_4) } else { (-FRAC_PI_4, 3.0 * FRAC_PI_4) };
-    View { yaw, pitch, offset: Vec3::ZERO, ortho: false }
+    let (yaw, pitch) = if plus {
+        (3.0 * FRAC_PI_4, FRAC_PI_4)
+    } else {
+        (-FRAC_PI_4, 3.0 * FRAC_PI_4)
+    };
+    View {
+        yaw,
+        pitch,
+        offset: Vec3::ZERO,
+        ortho: false,
+    }
 }
 
 // Settings panel in the "inset grouped" style: each group is a small heading above a rounded inset box whose
@@ -713,11 +911,18 @@ impl Group<'_> {
             self.ui.separator();
         }
         let size = egui::vec2(SETTINGS_WIDTH, SETTINGS_ROW_HEIGHT);
-        self.ui.allocate_ui_with_layout(size, egui::Layout::left_to_right(egui::Align::Center), |ui| {
-            ui.set_min_size(size);
-            ui.label(label);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), add_controls);
-        });
+        self.ui.allocate_ui_with_layout(
+            size,
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.set_min_size(size);
+                ui.label(label);
+                ui.with_layout(
+                    egui::Layout::right_to_left(egui::Align::Center),
+                    add_controls,
+                );
+            },
+        );
     }
 }
 
@@ -742,10 +947,15 @@ fn group(ui: &mut egui::Ui, title: &str, add_rows: impl FnOnce(&mut Group)) {
 // Segmented control: toggle buttons 4px apart, exactly one selected; a click selects its value. Rows lay out
 // controls right to left, placing the first button rightmost, so the buttons are added in reverse. Each segment is
 // at least as wide as the sliders' number boxes (a DragValue's minimum width, interact_size.x).
-fn segmented<T: PartialEq, const N: usize>(ui: &mut egui::Ui, value: &mut T, options: [(T, &str); N]) {
+fn segmented<T: PartialEq, const N: usize>(
+    ui: &mut egui::Ui,
+    value: &mut T,
+    options: [(T, &str); N],
+) {
     ui.spacing_mut().item_spacing.x = 4.0; // gap between segments
     for (option, label) in options.into_iter().rev() {
-        let button = egui::Button::selectable(*value == option, label).min_size(egui::vec2(ui.spacing().interact_size.x, 0.0));
+        let button = egui::Button::selectable(*value == option, label)
+            .min_size(egui::vec2(ui.spacing().interact_size.x, 0.0));
         if ui.add(button).clicked() {
             *value = option;
         }
@@ -755,10 +965,19 @@ fn segmented<T: PartialEq, const N: usize>(ui: &mut egui::Ui, value: &mut T, opt
 // Slider and its number box for a right-to-left row: egui's Slider lays its value box out in the parent's
 // direction (it would land left of the rail), so the box is a separate DragValue added first (rightmost) and the
 // rail is a Slider without its value. Floats show 2 decimals; dragging the box sweeps the range in ~200 px.
-fn slider<N: egui::emath::Numeric>(ui: &mut egui::Ui, value: &mut N, range: std::ops::RangeInclusive<N>) {
+fn slider<N: egui::emath::Numeric>(
+    ui: &mut egui::Ui,
+    value: &mut N,
+    range: std::ops::RangeInclusive<N>,
+) {
     let decimals = if N::INTEGRAL { 0 } else { 2 };
     let speed = (range.end().to_f64() - range.start().to_f64()) / 200.0;
-    ui.add(egui::DragValue::new(value).range(range.clone()).speed(speed).fixed_decimals(decimals));
+    ui.add(
+        egui::DragValue::new(value)
+            .range(range.clone())
+            .speed(speed)
+            .fixed_decimals(decimals),
+    );
     ui.add(egui::Slider::new(value, range).show_value(false));
 }
 
@@ -805,7 +1024,10 @@ fn load(path: &std::path::Path) -> Result<Mesh, String> {
             .map(|n| {
                 let mut v = [0.0; 3];
                 for (v, a) in v.iter_mut().zip(["x", "y", "z"]) {
-                    *v = n.attribute(a).and_then(|s| s.parse().ok()).ok_or("bad vertex")?;
+                    *v = n
+                        .attribute(a)
+                        .and_then(|s| s.parse().ok())
+                        .ok_or("bad vertex")?;
                 }
                 Ok(Vec3::from_array(v))
             })
@@ -813,7 +1035,12 @@ fn load(path: &std::path::Path) -> Result<Mesh, String> {
         for n in mesh.descendants().filter(|n| n.has_tag_name("triangle")) {
             let mut tri = [Vec3::ZERO; 3];
             for (p, a) in tri.iter_mut().zip(["v1", "v2", "v3"]) {
-                *p = n.attribute(a).and_then(|s| s.parse::<usize>().ok()).and_then(|i| verts.get(i)).copied().ok_or("bad triangle")?;
+                *p = n
+                    .attribute(a)
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .and_then(|i| verts.get(i))
+                    .copied()
+                    .ok_or("bad triangle")?;
             }
             let [a, b, c] = tri;
             let normal = (b - a).cross(c - a).normalize_or_zero();
@@ -825,31 +1052,62 @@ fn load(path: &std::path::Path) -> Result<Mesh, String> {
     }
     let tri_count = (data.len() / 18) as i32;
     // Camera framing covers the model and the origin.
-    let (center, radius) = ((lo.min(Vec3::ZERO) + hi.max(Vec3::ZERO)) / 2.0, (hi.max(Vec3::ZERO) - lo.min(Vec3::ZERO)).length() / 2.0);
+    let (center, radius) = (
+        (lo.min(Vec3::ZERO) + hi.max(Vec3::ZERO)) / 2.0,
+        (hi.max(Vec3::ZERO) - lo.min(Vec3::ZERO)).length() / 2.0,
+    );
     // Effectively infinite axis lines through the origin.
     let axis_colors = axis_colors();
     let axes = (0..3)
-        .flat_map(|i| [-1e4, 1e4].map(|end| Vec3::AXES[i] * radius * end).into_iter().flat_map(|p| p.to_array()).chain(axis_colors[2 * i]))
+        .flat_map(|i| {
+            [-1e4, 1e4]
+                .map(|end| Vec3::AXES[i] * radius * end)
+                .into_iter()
+                .flat_map(|p| p.to_array())
+                .chain(axis_colors[2 * i])
+        })
         .collect();
-    Ok(Mesh { data, axes, tri_count, bounds: [lo, hi], center, radius })
+    Ok(Mesh {
+        data,
+        axes,
+        tri_count,
+        bounds: [lo, hi],
+        center,
+        radius,
+    })
 }
 
 fn main() {
     let path = std::path::PathBuf::from(std::env::args().nth(1).unwrap_or("model.3mf".into()));
     let mesh = load(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-    let Mesh { tri_count, bounds, center, radius, .. } = mesh;
+    let Mesh {
+        tri_count,
+        bounds,
+        center,
+        radius,
+        ..
+    } = mesh;
     let axis_colors = axis_colors();
     // Watch the directory rather than the file: saving often writes a temp file and renames it over the
     // original, which would end a watch on the file itself.
-    let dir = std::fs::canonicalize(path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(".".as_ref())).unwrap();
+    let dir = std::fs::canonicalize(
+        path.parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .unwrap_or(".".as_ref()),
+    )
+    .unwrap();
     let file = dir.join(path.file_name().unwrap());
 
     eframe::run_native(
         "3MF viewer",
-        eframe::NativeOptions { wgpu_options: render::wgpu_options(), ..Default::default() },
+        eframe::NativeOptions {
+            wgpu_options: render::wgpu_options(),
+            ..Default::default()
+        },
         Box::new(move |cc| {
             // Monospaced text everywhere in the UI.
-            cc.egui_ctx.all_styles_mut(|s| s.override_text_style = Some(egui::TextStyle::Monospace));
+            cc.egui_ctx
+                .all_styles_mut(|s| s.override_text_style = Some(egui::TextStyle::Monospace));
             let rs = cc.wgpu_render_state.as_ref().unwrap();
             let renderer = Renderer::new(rs, &mesh.data, &mesh.axes);
             let msaa_supported = renderer.msaa_supported;
@@ -860,27 +1118,77 @@ fn main() {
             // demand, so it then requests a repaint: that wakes the event loop, and App::ui picks up the new mesh.
             let (tx, reload) = std::sync::mpsc::channel();
             let ctx = cc.egui_ctx.clone();
-            let mut watcher = new_debouncer(std::time::Duration::from_millis(200), move |res: DebounceEventResult| {
-                let changed = match res {
-                    Ok(DebouncedEventBatch::Events(events)) => events.iter().any(|e| e.path == file),
-                    Ok(_) => true, // Rescan (events were lost) or a future variant: reload to be safe
-                    Err(e) => {
-                        eprintln!("watch error: {e}");
-                        false
+            let mut watcher = new_debouncer(
+                std::time::Duration::from_millis(200),
+                move |res: DebounceEventResult| {
+                    let changed = match res {
+                        Ok(DebouncedEventBatch::Events(events)) => {
+                            events.iter().any(|e| e.path == file)
+                        }
+                        Ok(_) => true, // Rescan (events were lost) or a future variant: reload to be safe
+                        Err(e) => {
+                            eprintln!("watch error: {e}");
+                            false
+                        }
+                    };
+                    if changed && tx.send(load(&file)).is_ok() {
+                        ctx.request_repaint();
                     }
-                };
-                if changed && tx.send(load(&file)).is_ok() {
-                    ctx.request_repaint();
-                }
-            })
+                },
+            )
             .unwrap();
-            watcher.watcher().watch(&dir, RecursiveMode::NonRecursive).unwrap();
+            watcher
+                .watcher()
+                .watch(&dir, RecursiveMode::NonRecursive)
+                .unwrap();
             let dist = radius / (FOV / 2.0).tan() * 1.1; // frames the model and origin
-            let gestures = cc.display_handle().ok().and_then(|h| gestures::start(h.as_raw(), cc.egui_ctx.clone()));
-            Ok(Box::new(App { tri_count, center, radius, bounds, _watcher: watcher, reload, view: home_view(true), dist, motion: Motion::Free, omega: egui::Vec2::ZERO, offset_vel: Vec3::ZERO, last_frame: 0.0, animating: false, ortho_mix: 0.0, ortho_vel: 0.0, icons: Icons::new(), axis_colors: axis_colors.map(|c| {
-                let [r, g, b] = c.map(|v| (v * 255.0).round() as u8);
-                egui::Color32::from_rgb(r, g, b)
-            }), plus: [true; 3], home_plus: true, lightness: 0.7, shadow: 0.7, chroma: 0.15, opacity: 0.65, show_axes: true, show_mesh: false, show_dimensions: false, peels: 4, fps: None, fps_start: 0.0, fps_worst_dt: 0.0, pointer_down: false, arrow_start: [None; 4], msaa: msaa_supported, msaa_supported, gestures, trackpad_scroll: false, input_rate: egui::Vec2::ZERO, last_input: f64::NEG_INFINITY }))
+            let gestures = cc
+                .display_handle()
+                .ok()
+                .and_then(|h| gestures::start(h.as_raw(), cc.egui_ctx.clone()));
+            Ok(Box::new(App {
+                tri_count,
+                center,
+                radius,
+                bounds,
+                _watcher: watcher,
+                reload,
+                view: home_view(true),
+                dist,
+                motion: Motion::Free,
+                omega: egui::Vec2::ZERO,
+                offset_vel: Vec3::ZERO,
+                last_frame: 0.0,
+                animating: false,
+                ortho_mix: 0.0,
+                ortho_vel: 0.0,
+                icons: Icons::new(),
+                axis_colors: axis_colors.map(|c| {
+                    let [r, g, b] = c.map(|v| (v * 255.0).round() as u8);
+                    egui::Color32::from_rgb(r, g, b)
+                }),
+                plus: [true; 3],
+                home_plus: true,
+                lightness: 0.7,
+                shadow: 0.7,
+                chroma: 0.15,
+                opacity: 0.65,
+                show_axes: true,
+                show_mesh: false,
+                show_dimensions: false,
+                peels: 4,
+                fps: None,
+                fps_start: 0.0,
+                fps_worst_dt: 0.0,
+                pointer_down: false,
+                arrow_start: [None; 4],
+                msaa: msaa_supported,
+                msaa_supported,
+                gestures,
+                trackpad_scroll: false,
+                input_rate: egui::Vec2::ZERO,
+                last_input: f64::NEG_INFINITY,
+            }))
         }),
     )
     .unwrap();
@@ -900,7 +1208,13 @@ mod tests {
                 let up = if i == 2 { Vec3::Y } else { Vec3::Z };
                 let expected = Mat3::from_cols(up.cross(back), up, back);
                 let got = Mat3::from_quat(axis_view(i, plus).rot());
-                assert!((got - expected).to_cols_array().iter().all(|d| d.abs() < 1e-6), "axis {i} plus {plus}");
+                assert!(
+                    (got - expected)
+                        .to_cols_array()
+                        .iter()
+                        .all(|d| d.abs() < 1e-6),
+                    "axis {i} plus {plus}"
+                );
             }
         }
     }
@@ -912,7 +1226,10 @@ mod tests {
             let w = wrap_angle(a);
             assert!(w > -PI && w <= PI, "{a} -> {w}");
             let turns = (w - a) / std::f32::consts::TAU;
-            assert!((turns - turns.round()).abs() < 1e-5, "{a} -> {w} is not a whole number of turns away");
+            assert!(
+                (turns - turns.round()).abs() < 1e-5,
+                "{a} -> {w} is not a whole number of turns away"
+            );
         }
     }
 }

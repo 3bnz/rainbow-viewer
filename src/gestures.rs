@@ -50,7 +50,9 @@ struct State {
 
 // Starts listening on a Wayland display; None elsewhere (X11) or if the compositor lacks the protocol.
 pub fn start(display: RawDisplayHandle, ctx: egui::Context) -> Option<Gestures> {
-    let RawDisplayHandle::Wayland(handle) = display else { return None };
+    let RawDisplayHandle::Wayland(handle) = display else {
+        return None;
+    };
     // SAFETY: the display belongs to winit and lives until the process exits; the thread never outlives it.
     let backend = unsafe { Backend::from_foreign_display(handle.display.as_ptr().cast()) };
     let conn = Connection::from_backend(backend);
@@ -58,25 +60,50 @@ pub fn start(display: RawDisplayHandle, ctx: egui::Context) -> Option<Gestures> 
     let qh = queue.handle();
     let gestures: ZwpPointerGesturesV1 = globals.bind(&qh, 1..=3, ()).ok()?;
     // Each seat announces its capabilities on bind; gesture objects are created per pointer (see Dispatch below).
-    for global in globals.contents().clone_list().into_iter().filter(|g| g.interface == "wl_seat") {
-        globals.registry().bind::<wl_seat::WlSeat, _, _>(global.name, global.version.min(5), &qh, ());
+    for global in globals
+        .contents()
+        .clone_list()
+        .into_iter()
+        .filter(|g| g.interface == "wl_seat")
+    {
+        globals.registry().bind::<wl_seat::WlSeat, _, _>(
+            global.name,
+            global.version.min(5),
+            &qh,
+            (),
+        );
     }
-    let shared = Gestures(Arc::new(Mutex::new(Shared { zoom: 1.0, touched: false })));
-    let mut state = State { gestures, shared: shared.clone(), last_scale: 1.0, ctx };
+    let shared = Gestures(Arc::new(Mutex::new(Shared {
+        zoom: 1.0,
+        touched: false,
+    })));
+    let mut state = State {
+        gestures,
+        shared: shared.clone(),
+        last_scale: 1.0,
+        ctx,
+    };
     std::thread::Builder::new()
         .name("wayland-gestures".into())
-        .spawn(move || {
-            while queue.blocking_dispatch(&mut state).is_ok() {}
-        })
+        .spawn(move || while queue.blocking_dispatch(&mut state).is_ok() {})
         .ok()?;
     Some(shared)
 }
 
 impl Dispatch<wl_seat::WlSeat, ()> for State {
-    fn event(state: &mut Self, seat: &wl_seat::WlSeat, event: wl_seat::Event, _: &(), _: &Connection, qh: &QueueHandle<Self>) {
+    fn event(
+        state: &mut Self,
+        seat: &wl_seat::WlSeat,
+        event: wl_seat::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
         // Our own wl_pointer next to winit's; it is only needed to create the gesture objects. Hold gestures
         // need version 3 of the protocol.
-        if let wl_seat::Event::Capabilities { capabilities: wayland_client::WEnum::Value(caps) } = event
+        if let wl_seat::Event::Capabilities {
+            capabilities: wayland_client::WEnum::Value(caps),
+        } = event
             && caps.contains(wl_seat::Capability::Pointer)
         {
             let pointer = seat.get_pointer(qh, ());
@@ -89,7 +116,14 @@ impl Dispatch<wl_seat::WlSeat, ()> for State {
 }
 
 impl Dispatch<ZwpPointerGesturePinchV1, ()> for State {
-    fn event(state: &mut Self, _: &ZwpPointerGesturePinchV1, event: zwp_pointer_gesture_pinch_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+    fn event(
+        state: &mut Self,
+        _: &ZwpPointerGesturePinchV1,
+        event: zwp_pointer_gesture_pinch_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
         match event {
             zwp_pointer_gesture_pinch_v1::Event::Begin { .. } => state.last_scale = 1.0,
             zwp_pointer_gesture_pinch_v1::Event::Update { scale, .. } if scale > 0.0 => {
@@ -103,7 +137,14 @@ impl Dispatch<ZwpPointerGesturePinchV1, ()> for State {
 }
 
 impl Dispatch<ZwpPointerGestureHoldV1, ()> for State {
-    fn event(state: &mut Self, _: &ZwpPointerGestureHoldV1, event: zwp_pointer_gesture_hold_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+    fn event(
+        state: &mut Self,
+        _: &ZwpPointerGestureHoldV1,
+        event: zwp_pointer_gesture_hold_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
         // Only the touch-down matters: the end (fingers lifted or started moving) changes nothing.
         if let zwp_pointer_gesture_hold_v1::Event::Begin { .. } = event {
             state.shared.0.lock().unwrap().touched = true;
@@ -113,7 +154,15 @@ impl Dispatch<ZwpPointerGestureHoldV1, ()> for State {
 }
 
 impl Dispatch<WlRegistry, GlobalListContents> for State {
-    fn event(_: &mut Self, _: &WlRegistry, _: wayland_client::protocol::wl_registry::Event, _: &GlobalListContents, _: &Connection, _: &QueueHandle<Self>) {}
+    fn event(
+        _: &mut Self,
+        _: &WlRegistry,
+        _: wayland_client::protocol::wl_registry::Event,
+        _: &GlobalListContents,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
 }
 
 delegate_noop!(State: ignore WlPointer);

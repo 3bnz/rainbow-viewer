@@ -1,5 +1,5 @@
 [package]
-name = "model-viewer"
+name = "rainbow-viewer"
 version = "0.1.0"
 edition = "2024"
 

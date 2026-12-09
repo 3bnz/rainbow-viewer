@@ -1513,24 +1513,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "model-viewer"
-version = "0.1.0"
-dependencies = [
- "bytemuck",
- "eframe",
- "egui_extras",
- "glam",
- "notify-debouncer-mini",
- "palette",
- "raw-window-handle",
- "roxmltree 0.21.2",
- "wayland-backend",
- "wayland-client",
- "wayland-protocols",
- "zip",
-]
-
-[[package]]
 name = "moxcms"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2342,6 +2324,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 
 [[package]]
+name = "rainbow-viewer"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "eframe",
+ "egui_extras",
+ "glam",
+ "notify-debouncer-mini",
+ "palette",
+ "raw-window-handle",
+ "roxmltree",
+ "wayland-backend",
+ "wayland-client",
+ "wayland-protocols",
+ "zip",
+]
+
+[[package]]
 name = "range-alloc"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2437,15 +2437,6 @@ name = "roxmltree"
 version = "0.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6c20b6793b5c2fa6553b250154b78d6d0db37e72700ae35fad9387a46f487c97"
-
-[[package]]
-name = "roxmltree"
-version = "0.21.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9da7f59328b09405b181fee1018925fad50f157afb43c0c0f5c522c256dd5907"
-dependencies = [
- "memchr",
-]
 
 [[package]]
 name = "rustc-hash"
@@ -3010,7 +3001,7 @@ dependencies = [
  "kurbo 0.11.3",
  "log",
  "pico-args",
- "roxmltree 0.20.0",
+ "roxmltree",
  "simplecss",
  "siphasher",
  "strict-num",
