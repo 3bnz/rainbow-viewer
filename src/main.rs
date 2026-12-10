@@ -19,7 +19,6 @@ use std::sync::{Mutex, OnceLock, mpsc::Receiver};
 const FOV: f32 = 0.5; // vertical field of view in radians; ortho uses the same visible height at the target
 const ANIM_SECS: f64 = 0.4; // duration of button-triggered camera transitions
 const ARROW_STEP: f32 = std::f32::consts::PI / 12.0; // 15°: orbit per arrow key tap
-const FPS_WINDOW: f64 = 0.5; // FPS counter aggregation window in seconds: the worst frame rate is published once per window
 const HOLD_SECS: f64 = 0.25; // an arrow key held at least this long orbits continuously instead of stepping
 const ORBIT_SPEED: f32 = std::f32::consts::FRAC_PI_2; // 90°/s: continuous orbit while an arrow key is held
 // An axis line pointing (nearly) straight at the camera degenerates to a dot or a stub, so it fades out: hidden
@@ -117,6 +116,26 @@ where
     let x1 = (x * cos + (v + x * (zeta * k)) * (sin / wd)) * e;
     let v1 = (v * cos - (x * (k * k) + v * (zeta * k)) * (sin / wd)) * e;
     (x1, v1)
+}
+
+// Average frame rate: the frame loop pushes every frame's dt and once per second of accumulated frame time
+// update() returns the average over that second (frames / elapsed time).
+#[derive(Default)]
+struct Fps {
+    elapsed: f32, // frame time accumulated in the current second
+    frames: u32,  // frames counted in the current second
+}
+
+impl Fps {
+    fn update(&mut self, dt: f32) -> Option<f32> {
+        self.elapsed += dt;
+        self.frames += 1;
+        (self.elapsed >= 1.0).then(|| {
+            let fps = self.frames as f32 / self.elapsed;
+            *self = Self::default();
+            fps
+        })
+    }
 }
 
 fn smoothstep(t: f32) -> f32 {
@@ -344,10 +363,8 @@ struct App {
     plus: [bool; 3],
     home_plus: bool, // side the Reset button last set: true = positive axes towards the camera
     config: Configuration,
-    fps: Option<f32>, // worst frame rate of the last completed FPS_WINDOW; None = no continuous frames in it
-    fps_start: f64,   // start of the current window
-    fps_worst_dt: f32, // longest continuous frame interval in the current window (0 = none yet)
-    pointer_down: bool, // a pointer button was held last frame (drags produce frames continuously)
+    fps_counter: Fps,
+    fps: Option<f32>, // last average frame rate published by fps_counter; None until the first second has passed
     arrow_start: [Option<f64>; 4], // when each arrow key (left, right, up, down) went down; None = not held
     trackpad_scroll: bool, // the latest scroll came from a trackpad (pixel deltas): orbit instead of zoom
 }
@@ -499,24 +516,9 @@ impl eframe::App for App {
             }
         }
         let now = ui.input(|i| i.time);
-        // FPS counter: worst frame rate per FPS_WINDOW, updated once per window. Frames only happen on
-        // demand, so an interval counts only if the previous frame was part of continuous rendering (it asked for an
-        // immediate repaint, e.g. an animation, or a pointer button was held); idle gaps between frames don't count.
-        if ui.ctx().requested_repaint_last_pass() || self.pointer_down {
-            self.fps_worst_dt = self.fps_worst_dt.max(ui.input(|i| i.unstable_dt));
+        if let Some(fps) = self.fps_counter.update(ui.input(|i| i.unstable_dt)) {
+            self.fps = Some(fps);
         }
-        if now - self.fps_start >= FPS_WINDOW {
-            self.fps = (self.fps_worst_dt > 0.0).then(|| 1.0 / self.fps_worst_dt);
-            self.fps_worst_dt = 0.0;
-            self.fps_start = now;
-        } else if self.fps_worst_dt > 0.0 || self.fps.is_some() {
-            // Wake up at the end of the window so the reading is published (or cleared) even if rendering stops.
-            ui.ctx()
-                .request_repaint_after(std::time::Duration::from_secs_f64(
-                    self.fps_start + FPS_WINDOW - now,
-                ));
-        }
-        self.pointer_down = ui.input(|i| i.pointer.any_down());
         // Keys 1-5 press the buttons in order (Reset, X, Y, Z, projection), unless a text field has focus.
         use egui::Key::*;
         let typing = ui.ctx().egui_wants_keyboard_input();
@@ -720,7 +722,7 @@ impl eframe::App for App {
                                 }
                                 g.row("FPS", |ui| {
                                     ui.label(
-                                        self.fps.map_or("idle".to_owned(), |f| format!("{f:.0}")),
+                                        self.fps.map_or("–".to_owned(), |f| format!("{f:.0}")),
                                     );
                                 });
                                 g.row("Triangles", |ui| {
@@ -1253,10 +1255,8 @@ fn main() {
                     msaa: msaa_supported,
                     ..Default::default()
                 },
+                fps_counter: Fps::default(),
                 fps: None,
-                fps_start: 0.0,
-                fps_worst_dt: 0.0,
-                pointer_down: false,
                 arrow_start: [None; 4],
                 trackpad_scroll: false,
             }))
