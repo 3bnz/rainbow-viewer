@@ -1,10 +1,4 @@
-// Trackpad gestures on Wayland. winit 0.30 reports no touchpad gestures there, so we bind zwp_pointer_gestures_v1
-// ourselves on winit's own display connection, with a separate event queue that a background thread dispatches
-// (libwayland lets several threads read one connection). The thread records into shared state that the UI thread
-// takes each frame:
-// - pinch: updates multiply into a zoom factor, the same way egui's zoom_delta() works;
-// - hold: fingers coming to rest on the touchpad (libinput's hold gesture), which catches a coasting view.
-
+/// NOTE: All of this crap is only needed for wayland multitouch gesture support and should be dropped, once `egui` updates to `winit 0.31` (in beta as of writing). Also remember to remove the deps - `wayland-*`
 use std::sync::{Arc, Mutex};
 
 use eframe::egui;

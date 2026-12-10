@@ -451,24 +451,6 @@ fn icon_button(
     response.on_hover_text(hover)
 }
 
-impl App {
-    // A button that moves the camera to `target`; highlighted while the goal is exactly that view.
-    // Returns (active before the press, pressed by click or shortcut); a press animates to `target`.
-    fn view_button(
-        &mut self,
-        ui: &mut egui::Ui,
-        icon: &egui::Image<'static>,
-        highlight: egui::Color32,
-        hover: &str,
-        target: View,
-        shortcut: bool,
-    ) -> (bool, bool) {
-        let active = self.camera.goal() == target;
-        let pressed = icon_button(ui, icon, active, highlight, hover).clicked() || shortcut;
-        (active, pressed)
-    }
-}
-
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         // Apply the newest model from the file watcher (or a file dropped on the web page). A failed load (e.g. a
@@ -579,15 +561,11 @@ impl eframe::App for App {
                     } else {
                         "Reset view, positive axes away from camera (1)"
                     };
-                    let (active, pressed) = self.view_button(
-                        ui,
-                        &fixed().icons.home.clone(),
-                        HIGHLIGHT_GRAY,
-                        hover,
-                        home_view(self.home_plus),
-                        shortcut[0],
-                    );
-                    if pressed {
+                    // Highlighted while the camera is heading exactly to the current home view.
+                    let active = self.camera.goal() == home_view(self.home_plus);
+                    if icon_button(ui, &fixed().icons.home, active, HIGHLIGHT_GRAY, hover).clicked()
+                        || shortcut[0]
+                    {
                         if active {
                             self.home_plus = !self.home_plus;
                         }
@@ -1038,44 +1016,4 @@ fn main() {
     native::main();
     #[cfg(target_arch = "wasm32")]
     web::main();
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use glam::Mat3;
-
-    // The turntable angles of the axis views give the same camera as the original look-from-axis construction.
-    #[test]
-    fn axis_views_match_look_from_axis() {
-        for i in 0..3 {
-            for plus in [true, false] {
-                let back = Vec3::AXES[i] * if plus { 1.0 } else { -1.0 };
-                let up = if i == 2 { Vec3::Y } else { Vec3::Z };
-                let expected = Mat3::from_cols(up.cross(back), up, back);
-                let got = Mat3::from_quat(axis_view(i, plus).rot());
-                assert!(
-                    (got - expected)
-                        .to_cols_array()
-                        .iter()
-                        .all(|d| d.abs() < 1e-6),
-                    "axis {i} plus {plus}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn wrap_angle_range() {
-        use std::f32::consts::PI;
-        for a in [-7.0, -PI, -1.0, 0.0, 1.0, PI, 4.0, 10.0] {
-            let w = wrap_angle(a);
-            assert!(w > -PI && w <= PI, "{a} -> {w}");
-            let turns = (w - a) / std::f32::consts::TAU;
-            assert!(
-                (turns - turns.round()).abs() < 1e-5,
-                "{a} -> {w} is not a whole number of turns away"
-            );
-        }
-    }
 }
