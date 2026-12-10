@@ -1,4 +1,5 @@
 mod gestures;
+mod gizmo;
 mod render;
 
 use eframe::{egui, egui_wgpu};
@@ -360,7 +361,6 @@ impl Camera {
 struct App {
     model: Model,
     camera: Camera,
-    plus: [bool; 3],
     home_plus: bool, // side the Reset button last set: true = positive axes towards the camera
     config: Configuration,
     fps_counter: Fps,
@@ -519,11 +519,12 @@ impl eframe::App for App {
         if let Some(fps) = self.fps_counter.update(ui.input(|i| i.unstable_dt)) {
             self.fps = Some(fps);
         }
-        // Keys 1-5 press the buttons in order (Reset, X, Y, Z, projection), unless a text field has focus.
+        // Keys 1-2 press the buttons in order (Reset, projection) and X, Y, Z the gizmo's positive spheres, unless a
+        // text field has focus.
         use egui::Key::*;
         let typing = ui.ctx().egui_wants_keyboard_input();
-        let shortcut =
-            ui.input(|i| [Num1, Num2, Num3, Num4, Num5].map(|k| !typing && i.key_pressed(k)));
+        let shortcut = ui.input(|i| [Num1, Num2].map(|k| !typing && i.key_pressed(k)));
+        let axis_key = ui.input(|i| [X, Y, Z].map(|k| !typing && i.key_pressed(k)));
         // Arrow keys orbit in the same directions as dragging the view: left/right yaw around world Z, up/down pitch
         // around the camera's right axis. A tap (released within HOLD_SECS) steps ARROW_STEP on key-up; steps are
         // added to the goal, so taps made during a transition accumulate instead of being lost. Holding longer
@@ -598,7 +599,7 @@ impl eframe::App for App {
             .fixed_pos(egui::pos2(8.0, 8.0))
             .show(ui.ctx(), |ui| {
                 ui.horizontal(|ui| {
-                    // Like the axis buttons: pressing Reset while its view is active switches to the opposite side.
+                    // Pressing Reset while its view is active switches to the opposite side.
                     let hover = if self.home_plus {
                         "Reset view, positive axes towards camera (1)"
                     } else {
@@ -619,42 +620,12 @@ impl eframe::App for App {
                         self.camera.animate_to(home_view(self.home_plus), now);
                     }
 
-                    // Each axis button shows the side it last set (+ first); pressing it while that view is active
-                    // switches to the opposite side.
-                    for i in 0..3 {
-                        let icon = fixed().icons.axes[i][self.plus[i] as usize].clone();
-                        let hover = format!(
-                            "View from {}{} ({})",
-                            if self.plus[i] { "+" } else { "-" },
-                            ["X", "Y", "Z"][i],
-                            i + 2
-                        );
-                        // Switching sides fades the highlight between the + and - colors along with the camera.
-                        let minus = animate(ui, egui::Id::new(("axis side", i)), !self.plus[i]);
-                        let highlight = fixed().axis_colors[2 * i]
-                            .lerp_to_gamma(fixed().axis_colors[2 * i + 1], minus);
-                        let (active, pressed) = self.view_button(
-                            ui,
-                            &icon,
-                            highlight,
-                            &hover,
-                            axis_view(i, self.plus[i]),
-                            shortcut[i + 1],
-                        );
-                        if pressed {
-                            if active {
-                                self.plus[i] = !self.plus[i];
-                            }
-                            self.camera.animate_to(axis_view(i, self.plus[i]), now);
-                        }
-                    }
-
                     let (icon, hover) = if self.camera.view.ortho {
-                        (&fixed().icons.ortho, "Orthographic (5)")
+                        (&fixed().icons.ortho, "Orthographic (2)")
                     } else {
-                        (&fixed().icons.perspective, "Perspective (5)")
+                        (&fixed().icons.perspective, "Perspective (2)")
                     };
-                    if icon_button(ui, icon, false, HIGHLIGHT_GRAY, hover).clicked() || shortcut[4]
+                    if icon_button(ui, icon, false, HIGHLIGHT_GRAY, hover).clicked() || shortcut[1]
                     {
                         self.camera.view.ortho = !self.camera.view.ortho;
                     }
@@ -732,6 +703,31 @@ impl eframe::App for App {
                         });
                 });
             });
+        // Navigation gizmo in the top-right corner: clicking a sphere springs to that axis view (pressing the
+        // view that is already active switches to the opposite side); dragging it orbits like dragging the view.
+        // The X, Y and Z keys click the positive sphere, so pressing one again toggles between the + and - views.
+        let gizmo = gizmo::show(
+            ui.ctx(),
+            ui.max_rect(),
+            self.camera.view.rot(),
+            &fixed().axis_colors,
+            &fixed().icons.axes,
+        );
+        let key = axis_key.iter().position(|&k| k).map(|i| (i, true));
+        if let Some((i, mut plus)) = gizmo.clicked.or(key) {
+            if self.camera.goal() == axis_view(i, plus) {
+                plus = !plus;
+            }
+            self.camera.animate_to(axis_view(i, plus), now);
+        }
+        if gizmo.response.hovered() && ui.input(|i| i.pointer.any_pressed()) {
+            self.camera.catch();
+        }
+        if gizmo.drag != egui::Vec2::ZERO {
+            let d = -gizmo.drag * ORBIT_PER_POINT;
+            self.camera.orbit_by(Input::Drag, d.x, d.y, now);
+        }
+        let gizmo_dragging = gizmo.response.dragged_by(egui::PointerButton::Primary);
         {
             let rect = ui.max_rect();
             let response = ui.allocate_rect(rect, egui::Sense::drag());
@@ -787,7 +783,7 @@ impl eframe::App for App {
                     let d = -delta * ORBIT_PER_POINT;
                     self.camera.orbit_by(Input::Drag, d.x, d.y, now);
                 }
-            } else {
+            } else if !gizmo_dragging {
                 self.camera.release(Input::Drag, now); // a fling: let go while moving and it coasts
             }
             if response.dragged_by(egui::PointerButton::Secondary)
@@ -1249,7 +1245,6 @@ fn main() {
             Ok(Box::new(App {
                 model,
                 camera: Camera::new(dist),
-                plus: [true; 3],
                 home_plus: true,
                 config: Configuration {
                     msaa: msaa_supported,
