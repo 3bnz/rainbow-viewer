@@ -91,7 +91,7 @@ pub fn wgpu_options() -> egui_wgpu::WgpuConfiguration {
     });
     egui_wgpu::WgpuConfiguration {
         wgpu_setup: egui_wgpu::WgpuSetup::CreateNew(setup),
-        ..eframe::NativeOptions::default().wgpu_options
+        ..Default::default()
     }
 }
 

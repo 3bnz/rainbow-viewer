@@ -1,21 +1,27 @@
+#[cfg(not(target_arch = "wasm32"))]
 mod gestures;
 mod gizmo;
+#[cfg(not(target_arch = "wasm32"))]
+mod native;
 mod render;
+mod settings;
+#[cfg(target_arch = "wasm32")]
+mod web;
 
 use eframe::{egui, egui_wgpu};
 use glam::{
     Quat, Vec3,
     camera::rh::{proj::directx, view::look_at_mat4},
 };
-use notify_debouncer_mini::{
-    DebounceEventResult, DebouncedEventBatch, Debouncer, new_debouncer,
-    notify::{RecommendedWatcher, RecursiveMode},
-};
+#[cfg(not(target_arch = "wasm32"))]
+use native::{Platform, report};
 use palette::{IntoColor, Oklab, Oklch, Srgb};
-use raw_window_handle::HasDisplayHandle;
 use render::Renderer;
+use settings::Configuration;
 use std::io::Read;
-use std::sync::{Mutex, OnceLock, mpsc::Receiver};
+use std::sync::OnceLock;
+#[cfg(target_arch = "wasm32")]
+use web::{Platform, report};
 
 const FOV: f32 = 0.5; // vertical field of view in radians; ortho uses the same visible height at the target
 const ANIM_SECS: f64 = 0.4; // duration of button-triggered camera transitions
@@ -27,6 +33,13 @@ const ORBIT_SPEED: f32 = std::f32::consts::FRAC_PI_2; // 90°/s: continuous orbi
 const AXIS_HIDE_DEG: f32 = 5.0;
 const AXIS_SHOW_DEG: f32 = 10.0;
 const ORBIT_PER_POINT: f32 = 0.008; // radians of orbit per point of drag or trackpad scroll
+// Browsers report larger trackpad scroll deltas than winit gets from the compositor for the same finger travel (they
+// apply their own scroll scaling and acceleration on top), so trackpad orbit is scaled down there to feel the same.
+const TRACKPAD_ORBIT_SCALE: f32 = if cfg!(target_arch = "wasm32") {
+    0.5
+} else {
+    1.0
+};
 // Camera motion physics (see Motion). Everything integrates in closed form over the real elapsed time, not frame
 // counts, so coasting distance and settle time are the same at any (or an uneven) frame rate.
 const MOMENTUM_DECAY: f32 = 4.0; // 1/s: coasting angular velocity scales by exp(-MOMENTUM_DECAY * seconds)
@@ -141,35 +154,6 @@ impl Fps {
 
 fn smoothstep(t: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
-}
-
-// User-adjustable display settings, edited in the settings panel.
-struct Configuration {
-    show_axes: bool,
-    show_mesh: bool,       // white triangle edges over the faces
-    show_dimensions: bool, // min/max dots and coordinates on the axes
-    shadow: f32, // shading strength: 0 = flat colors .. 1 = faces turned away from the light go fully black
-    lightness: f32,
-    chroma: f32,
-    opacity: f32,
-    peels: i32,
-    msaa: bool, // 4× multisampling of the 3D view (peeled per sample)
-}
-
-impl Default for Configuration {
-    fn default() -> Self {
-        Self {
-            show_axes: true,
-            show_mesh: false,
-            show_dimensions: false,
-            shadow: 0.7,
-            lightness: 0.7,
-            chroma: 0.15,
-            opacity: 0.65,
-            peels: 4,
-            msaa: true,
-        }
-    }
 }
 
 // The live camera: eye = center + view.offset + view.rot() * z * dist. view.ortho is the requested projection.
@@ -373,27 +357,16 @@ struct App {
 // exactly once and then only hands out shared references, so it can be neither modified nor replaced. Being static,
 // it is never dropped, so the file watcher stays alive for the whole process.
 struct Fixed {
-    _watcher: Debouncer<RecommendedWatcher>, // kept alive: dropping it stops watching
-    // Models loaded by the watcher thread; read only through latest_reload(). Receiver is not Sync, which a static
-    // requires; only the UI thread locks it, so the Mutex is never contended.
-    reload: Mutex<Receiver<Result<Mesh, String>>>,
+    platform: Platform, // model reloads and trackpad gestures, see native.rs / web.rs
     icons: Icons,
     axis_colors: [egui::Color32; 6], // +X -X +Y -Y +Z -Z, see axis_colors()
     msaa_supported: bool, // per-sample shading is available (not on the GL fallback), so MSAA can be offered
-    gestures: Option<gestures::Gestures>, // Wayland trackpad pinch and hold (winit reports neither there)
 }
 
 static FIXED: OnceLock<Fixed> = OnceLock::new();
 
 fn fixed() -> &'static Fixed {
     FIXED.get().expect("FIXED not initialized")
-}
-
-impl Fixed {
-    // The newest model loaded by the watcher since the last call, if any.
-    fn latest_reload(&self) -> Option<Result<Mesh, String>> {
-        self.reload.lock().unwrap().try_iter().last()
-    }
 }
 
 // Button icons, built once; egui caches each rasterized SVG as a texture per URI and size.
@@ -498,9 +471,10 @@ impl App {
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
-        // Apply the newest model from the file watcher. A failed load (e.g. a half-written file) keeps the current
-        // model; the write that completes it triggers another load. The camera stays where it is.
-        if let Some(result) = fixed().latest_reload() {
+        // Apply the newest model from the file watcher (or a file dropped on the web page). A failed load (e.g. a
+        // half-written file) keeps the current model; the write that completes it triggers another load. The
+        // camera stays where it is.
+        if let Some(result) = fixed().platform.latest_reload(ui.ctx()) {
             match result {
                 Ok(mesh) => {
                     let rs = frame.wgpu_render_state().unwrap();
@@ -512,7 +486,7 @@ impl eframe::App for App {
                         .upload(&rs.device, &mesh.data, &mesh.axes);
                     self.model = mesh.model;
                 }
-                Err(e) => eprintln!("reload failed: {e}"),
+                Err(e) => report(&format!("reload failed: {e}")),
             }
         }
         let now = ui.input(|i| i.time);
@@ -649,57 +623,13 @@ impl eframe::App for App {
                         .gap(8.0) // between the eye button's bottom and the panel
                         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                         .show(|ui| {
-                            let config = &mut self.config;
-                            group(ui, "Objects", |g| {
-                                for (label, value) in [
-                                    ("Axes", &mut config.show_axes),
-                                    ("Mesh", &mut config.show_mesh),
-                                    ("Dimensions", &mut config.show_dimensions),
-                                ] {
-                                    g.row(label, |ui| {
-                                        ui.add(egui::Checkbox::without_text(value));
-                                    });
-                                }
-                            });
-                            group(ui, "Color", |g| {
-                                g.row("Theme", |ui| {
-                                    use egui::ThemePreference::*;
-                                    let current = ui.ctx().options(|o| o.theme_preference);
-                                    let mut theme = current;
-                                    segmented(
-                                        ui,
-                                        &mut theme,
-                                        [(System, "System"), (Dark, "Dark"), (Light, "Light")],
-                                    );
-                                    if theme != current {
-                                        ui.ctx().set_theme(theme);
-                                    }
-                                });
-                                g.row("Shadow", |ui| slider(ui, &mut config.shadow, 0.0..=1.0));
-                                g.row("Lightness", |ui| {
-                                    slider(ui, &mut config.lightness, 0.0..=1.0)
-                                });
-                                g.row("Chroma", |ui| slider(ui, &mut config.chroma, 0.0..=0.37));
-                            });
-                            group(ui, "X-ray", |g| {
-                                g.row("Opacity", |ui| slider(ui, &mut config.opacity, 0.0..=1.0));
-                                g.row("Depth", |ui| slider(ui, &mut config.peels, 1..=64));
-                            });
-                            group(ui, "Rendering", |g| {
-                                if fixed().msaa_supported {
-                                    g.row("MSAA", |ui| {
-                                        ui.add(egui::Checkbox::without_text(&mut config.msaa));
-                                    });
-                                }
-                                g.row("FPS", |ui| {
-                                    ui.label(
-                                        self.fps.map_or("–".to_owned(), |f| format!("{f:.0}")),
-                                    );
-                                });
-                                g.row("Triangles", |ui| {
-                                    ui.label(thousands(self.model.tri_count as u64));
-                                });
-                            });
+                            settings::show(
+                                ui,
+                                &mut self.config,
+                                fixed().msaa_supported,
+                                self.fps,
+                                self.model.tri_count,
+                            );
                         });
                 });
             });
@@ -750,7 +680,7 @@ impl eframe::App for App {
                 }
                 (i.smooth_scroll_delta, i.zoom_delta(), lifted)
             });
-            pinch *= fixed().gestures.as_ref().map_or(1.0, |g| g.take_zoom());
+            pinch *= fixed().platform.take_zoom();
             let hovered = response.hovered();
             let (orbit_scroll, zoom_scroll) = match hovered {
                 false => (egui::Vec2::ZERO, 0.0),
@@ -764,15 +694,13 @@ impl eframe::App for App {
             }
             // Fingers touching down on the touchpad catch the inertia, as they stop kinetic scrolling elsewhere.
             // Springs to a view keep going: only coasting is caught.
-            if fixed().gestures.as_ref().is_some_and(|g| g.take_touched())
-                && self.camera.motion == Motion::Free
-            {
+            if fixed().platform.take_touched() && self.camera.motion == Motion::Free {
                 self.camera.catch();
             }
             // A scroll delta is how far the content should move, the same sense as a drag, so the model follows
             // the fingers (with natural scrolling; the compositor's setting decides the direction, as in Blender).
             if orbit_scroll != egui::Vec2::ZERO {
-                let d = -orbit_scroll * ORBIT_PER_POINT;
+                let d = -orbit_scroll * ORBIT_PER_POINT * TRACKPAD_ORBIT_SCALE;
                 self.camera.orbit_by(Input::Scroll, d.x, d.y, now);
             }
             if lifted {
@@ -973,107 +901,6 @@ fn home_view(plus: bool) -> View {
     }
 }
 
-// Settings panel in the "inset grouped" style: each group is a small heading above a rounded inset box whose
-// rows are separated by lines. A row has the setting name on the left and its controls right-aligned. Every box
-// has the same fixed width (the popup sizes to it), so there is no column measuring: controls are laid out right
-// to left from the box's right edge, which is also why a row's controls must be added rightmost first.
-const SETTINGS_WIDTH: f32 = 260.0; // content width of each group box
-const SETTINGS_ROW_HEIGHT: f32 = 28.0;
-
-struct Group<'a> {
-    ui: &'a mut egui::Ui,
-    first: bool,
-}
-
-impl Group<'_> {
-    fn row(&mut self, label: &str, add_controls: impl FnOnce(&mut egui::Ui)) {
-        if !std::mem::take(&mut self.first) {
-            self.ui.separator();
-        }
-        let size = egui::vec2(SETTINGS_WIDTH, SETTINGS_ROW_HEIGHT);
-        self.ui.allocate_ui_with_layout(
-            size,
-            egui::Layout::left_to_right(egui::Align::Center),
-            |ui| {
-                ui.set_min_size(size);
-                ui.label(label);
-                ui.with_layout(
-                    egui::Layout::right_to_left(egui::Align::Center),
-                    add_controls,
-                );
-            },
-        );
-    }
-}
-
-fn group(ui: &mut egui::Ui, title: &str, add_rows: impl FnOnce(&mut Group)) {
-    ui.add_space(6.0);
-    ui.horizontal(|ui| {
-        ui.add_space(4.0); // leading padding, insetting the heading towards the box's content
-        ui.label(egui::RichText::new(title).weak());
-    });
-    ui.add_space(2.0);
-    egui::Frame::new()
-        .fill(ui.visuals().faint_bg_color)
-        .corner_radius(8)
-        .inner_margin(egui::Margin::symmetric(10, 2))
-        .show(ui, |ui| {
-            ui.set_width(SETTINGS_WIDTH);
-            ui.spacing_mut().item_spacing.y = 0.0; // rows are spaced by their height and the separators' own spacing
-            add_rows(&mut Group { ui, first: true });
-        });
-}
-
-// Segmented control: toggle buttons 4px apart, exactly one selected; a click selects its value. Rows lay out
-// controls right to left, placing the first button rightmost, so the buttons are added in reverse. Each segment is
-// at least as wide as the sliders' number boxes (a DragValue's minimum width, interact_size.x).
-fn segmented<T: PartialEq, const N: usize>(
-    ui: &mut egui::Ui,
-    value: &mut T,
-    options: [(T, &str); N],
-) {
-    ui.spacing_mut().item_spacing.x = 4.0; // gap between segments
-    for (option, label) in options.into_iter().rev() {
-        let button = egui::Button::selectable(*value == option, label)
-            .min_size(egui::vec2(ui.spacing().interact_size.x, 0.0));
-        if ui.add(button).clicked() {
-            *value = option;
-        }
-    }
-}
-
-// Slider and its number box for a right-to-left row: egui's Slider lays its value box out in the parent's
-// direction (it would land left of the rail), so the box is a separate DragValue added first (rightmost) and the
-// rail is a Slider without its value. Floats show 2 decimals; dragging the box sweeps the range in ~200 px.
-fn slider<N: egui::emath::Numeric>(
-    ui: &mut egui::Ui,
-    value: &mut N,
-    range: std::ops::RangeInclusive<N>,
-) {
-    let decimals = if N::INTEGRAL { 0 } else { 2 };
-    let speed = (range.end().to_f64() - range.start().to_f64()) / 200.0;
-    ui.add(
-        egui::DragValue::new(value)
-            .range(range.clone())
-            .speed(speed)
-            .fixed_decimals(decimals),
-    );
-    ui.add(egui::Slider::new(value, range).show_value(false));
-}
-
-// Integer with comma thousands separators, e.g. 1234567 -> "1,234,567".
-fn thousands(n: u64) -> String {
-    let digits = n.to_string();
-    let mut out = String::new();
-    for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i) % 3 == 0 {
-            out.push(',');
-        }
-        out.push(c);
-    }
-    out
-}
-
 // A loaded model: flat-shaded vertex buffer (position and normal per vertex; 3 floats each), the axis line
 // instances (both ends and the color; 3 floats each), plus the framing derived from it.
 struct Mesh {
@@ -1091,10 +918,10 @@ struct Model {
     radius: f32,       // half the diagonal of that box
 }
 
-// Errors instead of panics: the file may be read while it is still being written.
-fn load(path: &std::path::Path) -> Result<Mesh, String> {
+// Parses a 3MF file's bytes; errors instead of panics, as the file may be read while it is still being written.
+fn parse(bytes: &[u8]) -> Result<Mesh, String> {
     let mut xml = String::new();
-    zip::ZipArchive::new(std::fs::File::open(path).map_err(|e| e.to_string())?)
+    zip::ZipArchive::new(std::io::Cursor::new(bytes))
         .map_err(|e| e.to_string())?
         .by_name("3D/3dmodel.model")
         .map_err(|e| e.to_string())?
@@ -1165,99 +992,52 @@ fn load(path: &std::path::Path) -> Result<Mesh, String> {
     })
 }
 
-fn main() {
-    let path = std::path::PathBuf::from(std::env::args().nth(1).unwrap_or("model.3mf".into()));
-    let mesh = load(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-    let model = mesh.model;
-    let axis_colors = axis_colors();
-    // Watch the directory rather than the file: saving often writes a temp file and renames it over the
-    // original, which would end a watch on the file itself.
-    let dir = std::fs::canonicalize(
-        path.parent()
-            .filter(|d| !d.as_os_str().is_empty())
-            .unwrap_or(".".as_ref()),
-    )
-    .unwrap();
-    let file = dir.join(path.file_name().unwrap());
+impl App {
+    // Shared startup for both platforms: renderer, UI style and the Fixed state.
+    fn new(cc: &eframe::CreationContext, mesh: Mesh, platform: Platform) -> Self {
+        let model = mesh.model;
+        // Monospaced text everywhere in the UI.
+        cc.egui_ctx
+            .all_styles_mut(|s| s.override_text_style = Some(egui::TextStyle::Monospace));
+        let rs = cc.wgpu_render_state.as_ref().unwrap();
+        let renderer = Renderer::new(rs, &mesh.data, &mesh.axes);
+        let msaa_supported = renderer.msaa_supported;
+        rs.renderer.write().callback_resources.insert(renderer);
+        egui_extras::install_image_loaders(&cc.egui_ctx);
+        let dist = model.radius / (FOV / 2.0).tan() * 1.1; // frames the model and origin
+        let fixed = Fixed {
+            platform,
+            icons: Icons::new(),
+            axis_colors: axis_colors().map(|c| {
+                let [r, g, b] = c.map(|v| (v * 255.0).round() as u8);
+                egui::Color32::from_rgb(r, g, b)
+            }),
+            msaa_supported,
+        };
+        if FIXED.set(fixed).is_err() {
+            panic!("FIXED initialized twice");
+        }
+        App {
+            model,
+            camera: Camera::new(dist),
+            home_plus: true,
+            config: Configuration {
+                msaa: msaa_supported,
+                ..Default::default()
+            },
+            fps_counter: Fps::default(),
+            fps: None,
+            arrow_start: [None; 4],
+            trackpad_scroll: false,
+        }
+    }
+}
 
-    eframe::run_native(
-        "3MF viewer",
-        eframe::NativeOptions {
-            wgpu_options: render::wgpu_options(),
-            ..Default::default()
-        },
-        Box::new(move |cc| {
-            // Monospaced text everywhere in the UI.
-            cc.egui_ctx
-                .all_styles_mut(|s| s.override_text_style = Some(egui::TextStyle::Monospace));
-            let rs = cc.wgpu_render_state.as_ref().unwrap();
-            let renderer = Renderer::new(rs, &mesh.data, &mesh.axes);
-            let msaa_supported = renderer.msaa_supported;
-            rs.renderer.write().callback_resources.insert(renderer);
-            egui_extras::install_image_loaders(&cc.egui_ctx);
-            // Live reload: the debouncer coalesces bursts of events (a save is several writes) and calls back on its
-            // own thread, which parses the file there and hands the result to the UI thread. eframe only paints on
-            // demand, so it then requests a repaint: that wakes the event loop, and App::ui picks up the new mesh.
-            let (tx, reload) = std::sync::mpsc::channel();
-            let ctx = cc.egui_ctx.clone();
-            let mut watcher = new_debouncer(
-                std::time::Duration::from_millis(200),
-                move |res: DebounceEventResult| {
-                    let changed = match res {
-                        Ok(DebouncedEventBatch::Events(events)) => {
-                            events.iter().any(|e| e.path == file)
-                        }
-                        Ok(_) => true, // Rescan (events were lost) or a future variant: reload to be safe
-                        Err(e) => {
-                            eprintln!("watch error: {e}");
-                            false
-                        }
-                    };
-                    if changed && tx.send(load(&file)).is_ok() {
-                        ctx.request_repaint();
-                    }
-                },
-            )
-            .unwrap();
-            watcher
-                .watcher()
-                .watch(&dir, RecursiveMode::NonRecursive)
-                .unwrap();
-            let dist = model.radius / (FOV / 2.0).tan() * 1.1; // frames the model and origin
-            let gestures = cc
-                .display_handle()
-                .ok()
-                .and_then(|h| gestures::start(h.as_raw(), cc.egui_ctx.clone()));
-            let fixed = Fixed {
-                _watcher: watcher,
-                reload: Mutex::new(reload),
-                icons: Icons::new(),
-                axis_colors: axis_colors.map(|c| {
-                    let [r, g, b] = c.map(|v| (v * 255.0).round() as u8);
-                    egui::Color32::from_rgb(r, g, b)
-                }),
-                msaa_supported,
-                gestures,
-            };
-            if FIXED.set(fixed).is_err() {
-                panic!("FIXED initialized twice");
-            }
-            Ok(Box::new(App {
-                model,
-                camera: Camera::new(dist),
-                home_plus: true,
-                config: Configuration {
-                    msaa: msaa_supported,
-                    ..Default::default()
-                },
-                fps_counter: Fps::default(),
-                fps: None,
-                arrow_start: [None; 4],
-                trackpad_scroll: false,
-            }))
-        }),
-    )
-    .unwrap();
+fn main() {
+    #[cfg(not(target_arch = "wasm32"))]
+    native::main();
+    #[cfg(target_arch = "wasm32")]
+    web::main();
 }
 
 #[cfg(test)]

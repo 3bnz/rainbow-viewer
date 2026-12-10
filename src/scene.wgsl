@@ -19,7 +19,9 @@ struct Scene {
 
 @group(0) @binding(0) var<uniform> u: Scene;
 @group(0) @binding(1) var prev: $DEPTH; // depth of the previous layer
-@group(0) @binding(2) var<uniform> peel: u32; // 0 for the first layer: nothing to peel against
+// 0 for the first layer: nothing to peel against. Only .x is used; uniform buffers must be a multiple of 16 bytes on
+// WebGL2 (no DownlevelFlags::BUFFER_BINDINGS_NOT_16_BYTE_ALIGNED), so the flag is padded to a vec4.
+@group(0) @binding(2) var<uniform> peel: vec4<u32>;
 
 // Set when the device can't disable depth clipping: the axes are then cut at the far plane instead of clamped.
 override CLIP_FAR: bool = false;
@@ -121,7 +123,7 @@ fn fs_scene(in: VOut $SI_ARG) -> FOut {
     let edge_px = in.bary / fwidth(in.bary); // before the discard: derivatives need uniform control flow
     let z = clamp(in.pos.z, 0.0, 1.0);
     let prev_z = $Z_UNPACK(textureLoad(prev, vec2<i32>(in.pos.xy), $SI));
-    if peel != 0u && z <= prev_z {
+    if peel.x != 0u && z <= prev_z {
         discard;
     }
     var out: FOut;
