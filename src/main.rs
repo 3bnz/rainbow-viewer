@@ -56,9 +56,10 @@ const VIEW_DAMPING: f32 = 0.75;
 // Highlight of the Reset and display-settings buttons: neutral gray at the axis colors' OKLCH lightness 0.6.
 const HIGHLIGHT_GRAY: egui::Color32 = egui::Color32::from_gray(128);
 
-// Everything that describes what the camera shows. All fields are plain floats that add, subtract and scale
-// component-wise, so the same struct also serves as a velocity (per second) and as a difference between views,
-// and every animation (springs, coasting, catching, direct input) treats all of them alike.
+// Where the camera is and what it looks at (the projection is separate: Camera::ortho). All fields are plain
+// floats that add, subtract and scale component-wise, so the same struct also serves as a velocity (per second)
+// and as a difference between views, and every animation (springs, coasting, catching, direct input) treats all
+// of them alike.
 // The orientation is a turntable: yaw around world Z, then pitch around the camera's right axis (0 = looking
 // straight down, pi/2 = level, pi = straight up). There is no roll, so world Z always stays vertical on screen
 // (upside down when pitched past the pole); every preset view is exactly such a pair. Both angles are kept wrapped
@@ -69,7 +70,6 @@ struct View {
     pitch: f32,
     pan: Vec2, // target offset from the model center in the camera's screen plane (right, up), world units
     zoom: f32, // ln of the distance from the target to the eye (of the perspective view)
-    ortho: f32, // projection blend: 0 = perspective .. 1 = orthographic (clamped to that range when drawn)
 }
 
 impl std::ops::Add for View {
@@ -80,7 +80,6 @@ impl std::ops::Add for View {
             pitch: self.pitch + o.pitch,
             pan: self.pan + o.pan,
             zoom: self.zoom + o.zoom,
-            ortho: self.ortho + o.ortho,
         }
     }
 }
@@ -100,7 +99,6 @@ impl std::ops::Mul<f32> for View {
             pitch: self.pitch * s,
             pan: self.pan * s,
             zoom: self.zoom * s,
-            ortho: self.ortho * s,
         }
     }
 }
@@ -137,12 +135,7 @@ impl View {
     // One norm over all fields, for thresholds. Pan is divided by `scale` (the model size) to make it unitless.
     fn size(&self, scale: f32) -> f32 {
         let p = self.pan / scale.max(1e-6);
-        (self.yaw.powi(2)
-            + self.pitch.powi(2)
-            + p.length_squared()
-            + self.zoom.powi(2)
-            + self.ortho.powi(2))
-        .sqrt()
+        (self.yaw.powi(2) + self.pitch.powi(2) + p.length_squared() + self.zoom.powi(2)).sqrt()
     }
 
     // One step over dt of the damped spring towards `to`, from this view moving at `vel`; returns the new view
@@ -244,9 +237,12 @@ struct Camera {
     current: View,
     velocity: View,
     motion: Motion,
-    // Requested projection (0 = perspective, 1 = orthographic). current.ortho always springs to it, whatever the
-    // motion, so toggling the projection neither interrupts a drag nor freezes half way when a drag starts.
-    projection: f32,
+    // Requested projection. The drawn blend ortho_mix (0 = perspective .. 1 = orthographic, clamped to that range
+    // when drawn) springs to it on its own, whatever the motion, so toggling the projection neither interrupts a
+    // drag nor freezes half way when a drag starts.
+    ortho: bool,
+    ortho_mix: f32,
+    ortho_vel: f32,   // rate of ortho_mix, per second
     last_frame: f64,  // time of the previous frame, for integrating the motion
     animating: bool, // the previous frame was part of continuous motion (it asked for the next frame)
     input_rate: View, // smoothed rate of the drag or trackpad scroll in progress
@@ -254,12 +250,14 @@ struct Camera {
 }
 
 impl Camera {
-    fn new(view: View) -> Self {
+    fn new(view: View, ortho: bool) -> Self {
         Camera {
             current: view,
             velocity: View::default(),
             motion: Motion::Free,
-            projection: view.ortho,
+            ortho,
+            ortho_mix: ortho as i32 as f32,
+            ortho_vel: 0.0,
             last_frame: 0.0,
             animating: false,
             input_rate: View::default(),
@@ -267,35 +265,27 @@ impl Camera {
         }
     }
 
-    // Where the camera is heading: the end of the running transition (or the current view), with the
-    // requested projection.
+    // Where the camera is heading: the end of the running transition, or the current view.
     fn goal(&self) -> View {
-        let to = match self.motion {
+        match self.motion {
             Motion::Spring(to) => to,
             _ => self.current,
-        };
-        View {
-            ortho: self.projection,
-            ..to
         }
     }
 
-    // Set the velocity of everything but the projection, which keeps springing on its own.
-    fn set_velocity(&mut self, v: View) {
-        self.velocity = View {
-            ortho: self.velocity.ortho,
-            ..v
-        };
+    // Whether the camera is heading to `view` with projection `ortho`, e.g. to highlight a view button.
+    fn heading_to(&self, view: View, ortho: bool) -> bool {
+        self.goal() == view && self.ortho == ortho
     }
 
     // Spring to a view from the current motion; the velocity carries over, so a coasting view curves into the
     // target.
-    fn animate_to(&mut self, to: View, now: f64) {
+    fn animate_to(&mut self, to: View, ortho: bool, now: f64) {
         if matches!(self.motion, Motion::Held(_)) && now - self.last_input > MOMENTUM_STALE {
-            self.set_velocity(View::default()); // the held input had come to rest
+            self.velocity = View::default(); // the held input had come to rest
         }
         self.motion = Motion::Spring(to);
-        self.projection = to.ortho;
+        self.ortho = ortho;
     }
 
     // A step made directly by the user. The velocity comes from the real time between movements, low-pass
@@ -310,7 +300,7 @@ impl Camera {
             self.input_rate = self.input_rate + (d * (1.0 / dt) - self.input_rate) * a;
         }
         self.last_input = now;
-        self.set_velocity(self.input_rate);
+        self.velocity = self.input_rate;
         self.motion = Motion::Held(input);
     }
 
@@ -327,11 +317,7 @@ impl Camera {
     // smooth exponential brake (x = -v/k makes the spring's linear term vanish); the underdamping adds a small
     // settle. Springs to a view are caught the same way.
     fn catch(&mut self) {
-        let moving = View {
-            ortho: 0.0,
-            ..self.velocity
-        } != View::default();
-        if matches!(self.motion, Motion::Spring(_)) || moving {
+        if matches!(self.motion, Motion::Spring(_)) || self.velocity != View::default() {
             self.motion =
                 Motion::Spring((self.current + self.velocity * (1.0 / SPRING_K)).wrapped());
         }
@@ -342,7 +328,7 @@ impl Camera {
         if self.motion == Motion::Held(input) {
             self.motion = Motion::Free;
             if now - self.last_input > MOMENTUM_STALE {
-                self.set_velocity(View::default());
+                self.velocity = View::default();
             }
         }
     }
@@ -362,10 +348,6 @@ impl Camera {
         let rest = View::default();
         match self.motion {
             Motion::Spring(to) => {
-                let to = View {
-                    ortho: self.projection,
-                    ..to
-                };
                 let (view, vel) = self.current.interpolate(self.velocity, to, dt);
                 if view.delta(to).size(scale) < 1e-4 && vel.size(scale) < 1e-3 {
                     // Land exactly on the target, so view buttons compare equal.
@@ -374,40 +356,28 @@ impl Camera {
                     (self.current, self.velocity) = (view, vel);
                 }
             }
-            motion => {
-                // Outside a spring to a view, only the projection springs (to its goal) ...
-                let (x, w) = spring_step(
-                    self.current.ortho - self.projection,
-                    self.velocity.ortho,
-                    VIEW_DAMPING,
-                    dt,
-                );
-                let (x, w) = if x.abs() < 1e-4 && w.abs() < 1e-3 {
-                    (0.0, 0.0)
+            Motion::Free => {
+                let (view, vel) = self.current.coast(self.velocity, dt);
+                self.current = view;
+                self.velocity = if vel.size(scale) < MOMENTUM_MIN {
+                    rest
                 } else {
-                    (x, w)
+                    vel
                 };
-                // ... and everything else coasts unless held.
-                if motion == Motion::Free {
-                    let vel = View {
-                        ortho: 0.0,
-                        ..self.velocity
-                    };
-                    let (view, vel) = self.current.coast(vel, dt);
-                    self.current = view;
-                    self.velocity = if vel.size(scale) < MOMENTUM_MIN {
-                        rest
-                    } else {
-                        vel
-                    };
-                }
-                self.current.ortho = self.projection + x;
-                self.velocity.ortho = w;
             }
+            Motion::Held(_) => {}
         }
+        // The projection springs to its goal whatever the motion.
+        let goal = self.ortho as i32 as f32;
+        let (x, w) = spring_step(self.ortho_mix - goal, self.ortho_vel, VIEW_DAMPING, dt);
+        (self.ortho_mix, self.ortho_vel) = if x.abs() < 1e-4 && w.abs() < 1e-3 {
+            (goal, 0.0)
+        } else {
+            (goal + x, w)
+        };
         self.animating = matches!(self.motion, Motion::Spring(_) | Motion::Held(Input::Keys))
             || (self.motion == Motion::Free && self.velocity != rest)
-            || self.current.ortho != self.projection;
+            || self.ortho_mix != goal;
         self.animating
     }
 }
@@ -602,7 +572,8 @@ impl eframe::App for App {
                 ..View::default()
             };
             let goal = self.camera.goal();
-            self.camera.animate_to((goal + step).wrapped(), now);
+            let ortho = self.camera.ortho;
+            self.camera.animate_to((goal + step).wrapped(), ortho, now);
         }
         if hold.contains(&true) {
             // Orbit for the real time since the previous frame, but not from before the hold began.
@@ -615,7 +586,7 @@ impl eframe::App for App {
             let cam = &mut self.camera;
             let a = (now - cam.last_frame.max(hold_start)).max(0.0) as f32;
             cam.current = (cam.current + rates * a).wrapped();
-            cam.set_velocity(rates);
+            cam.velocity = rates;
             cam.last_input = now;
             cam.motion = Motion::Held(Input::Keys);
             ui.ctx().request_repaint();
@@ -639,24 +610,27 @@ impl eframe::App for App {
                     };
                     // Highlighted while the camera is heading exactly to the current home view.
                     let fit = fit_zoom(&self.model);
-                    let active = self.camera.goal() == home_view(self.home_plus, fit);
+                    let active = self
+                        .camera
+                        .heading_to(home_view(self.home_plus, fit), false);
                     if icon_button(ui, &fixed().icons.home, active, HIGHLIGHT_GRAY, hover).clicked()
                         || shortcut[0]
                     {
                         if active {
                             self.home_plus = !self.home_plus;
                         }
-                        self.camera.animate_to(home_view(self.home_plus, fit), now);
+                        self.camera
+                            .animate_to(home_view(self.home_plus, fit), false, now);
                     }
 
-                    let (icon, hover) = if self.camera.projection > 0.5 {
+                    let (icon, hover) = if self.camera.ortho {
                         (&fixed().icons.ortho, "Orthographic (5)")
                     } else {
                         (&fixed().icons.perspective, "Perspective (5)")
                     };
                     if icon_button(ui, icon, false, HIGHLIGHT_GRAY, hover).clicked() || shortcut[1]
                     {
-                        self.camera.projection = 1.0 - self.camera.projection;
+                        self.camera.ortho = !self.camera.ortho;
                     }
 
                     let settings = egui::Id::new("settings");
@@ -702,10 +676,10 @@ impl eframe::App for App {
         let key = axis_key.iter().position(|&k| k).map(|i| (i, true));
         if let Some((i, mut plus)) = gizmo.clicked.or(key) {
             let fit = fit_zoom(&self.model);
-            if self.camera.goal() == axis_view(i, plus, fit) {
+            if self.camera.heading_to(axis_view(i, plus, fit), true) {
                 plus = !plus;
             }
-            self.camera.animate_to(axis_view(i, plus, fit), now);
+            self.camera.animate_to(axis_view(i, plus, fit), true, now);
         }
         if gizmo.response.hovered() && ui.input(|i| i.pointer.any_pressed()) {
             self.camera.catch();
@@ -804,7 +778,7 @@ impl eframe::App for App {
                 view.dist(),
                 half_height(&view),
             );
-            let half_fov = (h / dist).atan() * (1.0 - view.ortho.clamp(0.0, 1.0));
+            let half_fov = (h / dist).atan() * (1.0 - self.camera.ortho_mix.clamp(0.0, 1.0));
             let (eye_dist, proj) = if half_fov < 1e-3 {
                 let far = dist + self.model.radius * 10.0;
                 (
@@ -949,7 +923,6 @@ fn axis_view(i: usize, plus: bool, zoom: f32) -> View {
         pitch,
         pan: Vec2::ZERO,
         zoom,
-        ortho: 1.0,
     }
 }
 
@@ -978,7 +951,6 @@ fn home_view(plus: bool, zoom: f32) -> View {
         pitch,
         pan: Vec2::ZERO,
         zoom,
-        ortho: 0.0,
     }
 }
 
@@ -1101,7 +1073,7 @@ impl App {
         }
         App {
             model,
-            camera: Camera::new(home_view(true, fit_zoom(&model))),
+            camera: Camera::new(home_view(true, fit_zoom(&model)), false),
             home_plus: true,
             config: Configuration {
                 msaa: msaa_supported,
