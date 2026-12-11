@@ -80,7 +80,7 @@ pub struct Renderer {
     drawn: bool, // whether the last prepare rendered anything (paint skips otherwise)
 }
 
-// Device request: egui's defaults plus depth-clip control (unclipped depth for the "infinite" axes) when available.
+// Device request: egui's defaults plus depth-clip control (unclipped depth for the axes) when available.
 pub fn wgpu_options() -> egui_wgpu::WgpuConfiguration {
     let mut setup = egui_wgpu::WgpuSetupCreateNew::without_display_handle();
     let base = setup.device_descriptor.clone();
@@ -279,7 +279,7 @@ fn pipelines(
             cache: None,
         })
     };
-    // Model: position and normal per vertex. Axes: one instance per axis with both ends and the color.
+    // Model: position and normal per vertex. Axes: one instance per half-axis with both ends and the color.
     let model_attributes = [f32x3(0, 0), f32x3(12, 1)];
     let model = scene_pipeline(
         "model",
@@ -627,7 +627,7 @@ impl egui_wgpu::CallbackTrait for Frame {
                 if self.show_axes {
                     pass.set_pipeline(&p.axis);
                     pass.set_vertex_buffer(0, r.axes.slice(..));
-                    pass.draw(0..6, 0..3);
+                    pass.draw(0..6, 0..6);
                 }
             }
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {

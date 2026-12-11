@@ -32,6 +32,7 @@ struct VOut {
     @location(1) c: vec3<f32>,    // axis color (gamma-encoded sRGB)
     @location(2) bary: vec3<f32>, // barycentric coordinates for the wireframe
     @location(3) @interpolate(flat) fade: f32, // axis opacity (1 for the model)
+    @location(4) t: f32,          // along an axis line: 0 at the origin .. 1 at its tip, fully transparent there
 }
 
 @vertex
@@ -41,36 +42,46 @@ fn vs_model(@builtin(vertex_index) vi: u32, @location(0) p: vec3<f32>, @location
     o.n = n;
     o.c = vec3(0.0);
     o.fade = 1.0;
+    o.t = 0.0;
     // Triangles are unindexed, so the corner is the vertex index mod 3.
     o.bary = select(vec3(0.0), vec3(1.0), vec3(vi % 3u) == vec3(0u, 1u, 2u));
     return o;
 }
 
-// Clip the segment a -> b to the half-space where f(clip) = dot(plane, clip) >= 0.
-fn clip_segment(a: ptr<function, vec4<f32>>, b: ptr<function, vec4<f32>>, plane: vec4<f32>) {
+// Clip the segment a -> b to the half-space where f(clip) = dot(plane, clip) >= 0. Each end carries its position t
+// along the line, which moves with it (clip space is linear in world space, so the same mix applies).
+fn clip_segment(a: ptr<function, vec4<f32>>, b: ptr<function, vec4<f32>>, ta: ptr<function, f32>, tb: ptr<function, f32>, plane: vec4<f32>) {
     let fa = dot(plane, *a);
     let fb = dot(plane, *b);
     if fa < 0.0 && fb >= 0.0 {
-        *a = mix(*a, *b, fa / (fa - fb));
+        let s = fa / (fa - fb);
+        *a = mix(*a, *b, s);
+        *ta = mix(*ta, *tb, s);
     } else if fb < 0.0 && fa >= 0.0 {
-        *b = mix(*b, *a, fb / (fb - fa));
+        let s = fb / (fb - fa);
+        *b = mix(*b, *a, s);
+        *tb = mix(*tb, *ta, s);
     }
 }
 
-// Axis lines as screen-space quads (WebGPU has no wide lines): one instance per axis, 6 vertices (two triangles).
+// Axis lines as screen-space quads (WebGPU has no wide lines): one instance per half-axis (+X -X +Y -Y +Z -Z),
+// 6 vertices (two triangles). Each runs from the origin (pa) to its tip (pb) and fades from the color to transparent.
 // The segment is clipped to the near plane in clip space before projecting, so ends behind the eye don't flip.
 @vertex
-fn vs_axis(@builtin(vertex_index) vi: u32, @builtin(instance_index) axis: u32, @location(0) pa: vec3<f32>, @location(1) pb: vec3<f32>, @location(2) color: vec3<f32>) -> VOut {
+fn vs_axis(@builtin(vertex_index) vi: u32, @builtin(instance_index) half: u32, @location(0) pa: vec3<f32>, @location(1) pb: vec3<f32>, @location(2) color: vec3<f32>) -> VOut {
     var a = u.mvp * vec4(pa, 1.0);
     var b = u.mvp * vec4(pb, 1.0);
-    clip_segment(&a, &b, vec4(0.0, 0.0, 1.0, 0.0)); // near: z >= 0
+    var ta = 0.0;
+    var tb = 1.0;
+    clip_segment(&a, &b, &ta, &tb, vec4(0.0, 0.0, 1.0, 0.0)); // near: z >= 0
     if CLIP_FAR {
-        clip_segment(&a, &b, vec4(0.0, 0.0, -1.0, 1.0)); // far: z <= w
+        clip_segment(&a, &b, &ta, &tb, vec4(0.0, 0.0, -1.0, 1.0)); // far: z <= w
     }
     var o: VOut;
     o.n = vec3(0.0);
     o.c = color;
     o.bary = vec3(1.0);
+    let axis = half / 2u;
     o.fade = select(select(u.fade_z, u.fade_y, axis == 1u), u.fade_x, axis == 0u);
     // Entirely behind the near plane, or faded out (so it takes no peeling layer): degenerate, culled by clipping.
     if o.fade <= 0.0 || (dot(vec4(0.0, 0.0, 1.0, 0.0), a) < 0.0 && dot(vec4(0.0, 0.0, 1.0, 0.0), b) < 0.0) {
@@ -87,6 +98,7 @@ fn vs_axis(@builtin(vertex_index) vi: u32, @builtin(instance_index) axis: u32, @
     let end_b = corner == 1u || corner == 2u || corner == 4u;
     let plus = corner == 2u || corner == 4u || corner == 5u;
     let c = select(a, b, end_b);
+    o.t = select(ta, tb, end_b); // perspective-correct interpolation keeps t linear along the line in world space
     // Offset in NDC (2 / viewport per pixel), scaled by w so it survives the perspective divide.
     let offset = side * select(-1.0, 1.0, plus) * u.axis * 2.0 / u.viewport;
     o.pos = vec4(c.xy + offset * c.w, c.z, c.w);
@@ -130,7 +142,8 @@ fn fs_scene(in: VOut $SI_ARG) -> FOut {
     out.depth = z;
     $Z_SET
     if all(in.n == vec3(0.0)) {
-        out.color = vec4(in.c * in.fade, in.fade); // premultiplied, like the faces
+        let alpha = in.fade * (1.0 - in.t);
+        out.color = vec4(in.c * alpha, alpha); // premultiplied, like the faces
         return out;
     }
     let n = normalize(in.n);
