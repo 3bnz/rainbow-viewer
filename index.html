@@ -1,5 +1,4 @@
 <!DOCTYPE html>
-<!-- Web build: `trunk serve` (or `trunk build --release`, output in dist/). Drop a .3mf file onto the page to view it. -->
 <html lang="en">
 <head>
     <meta charset="utf-8">
@@ -14,10 +13,7 @@
 <body>
     <canvas id="canvas"></canvas>
     <script>
-        // eframe takes touches from touch events, but Chrome also sends pointer events for them, which eframe turns
-        // into extra primary-button presses at each finger. A second finger then makes the pointer jump to it, and
-        // eframe runs a frame on pointerdown before the touchstart arrives, so the jump orbits the view. Stop touch
-        // pointer events here, in the capture phase on window, before they reach eframe's listeners.
+        // Chrome also sends pointer events for touches, which eframe turns into extra presses that make the view jump.
         for (const type of ["pointerdown", "pointerup"]) {
             window.addEventListener(type, e => { if (e.pointerType === "touch") e.stopPropagation(); }, { capture: true });
         }

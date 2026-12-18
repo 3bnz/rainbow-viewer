@@ -1,57 +1,33 @@
-// Pointer gestures: turns egui's input, and on Wayland the trackpad gestures winit does not report, into one camera
-// gesture per frame. It knows nothing of the app (no camera, model or speeds) and uses nothing from this crate, only
-// the input: what the user did, in screen points and zoom factors.
-//
-// Only one gesture wins each frame, in this order: Catch, Release, two-finger touch, orbit (primary drag, trackpad
-// scroll), pan or zoom (secondary or middle drag, mouse wheel, pinch). The losing input of that frame is dropped, not
-// kept for later; it is only that frame's small increment.
+// One gesture wins each frame; the losing input of that frame is dropped, not kept for later.
 
 use eframe::egui;
 
 #[cfg(not(target_arch = "wasm32"))]
 mod wayland;
 
-// ln of the zoom factor per point of mouse wheel scroll.
-const WHEEL_ZOOM: f32 = 0.003;
-// Browsers report larger trackpad scroll deltas than winit gets from the compositor for the same finger travel (they
-// apply their own scroll scaling and acceleration on top), so trackpad scroll is scaled down there to feel the same.
-const TRACKPAD_SCALE: f32 = if cfg!(target_arch = "wasm32") {
-    0.5
-} else {
-    1.0
-};
-
-// What the pointer input did to the view this frame. Exactly one per frame.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Gesture {
-    // Nothing to do.
     None,
-    // Stop the motion: a press in the view, a second finger landing on a touchscreen, or fingers touching down on the
-    // touchpad (Wayland).
     Catch,
-    // Rotate by `delta` points: a primary drag, one finger on a touchscreen, or a two-finger trackpad scroll.
     Orbit { delta: egui::Vec2 },
-    // Pan by `pan` points and zoom by the factor `zoom` (> 1 = closer, 1 = none): a secondary or middle drag, two
-    // fingers on a touchscreen, a mouse wheel, or a trackpad pinch.
+    // zoom: > 1 = closer
     PanZoom { pan: egui::Vec2, zoom: f32 },
-    // The orbit or pan in progress ended: a button or finger lifted, or a trackpad scroll ended.
     Release,
 }
 
-// The kind of orbit or pan in progress; each ends in its own way.
 #[derive(Clone, Copy, PartialEq)]
 enum Held {
-    Drag,   // primary drag or one finger: ends when the drag does
-    Scroll, // trackpad scroll: ends when the fingers lift (phase End; browsers never report it)
-    Pan,    // secondary or middle drag, or two fingers: ends when neither is left
+    Drag,
+    Scroll, // ends on phase End, which browsers never report
+    Pan,
 }
 
 pub struct Gestures {
-    trackpad_scroll: bool, // the latest scroll came from a trackpad (point deltas): orbit instead of zoom
-    touch_gesture: bool,   // a second finger landed and not every finger has lifted since
-    held: Option<Held>,    // the orbit or pan in progress, which a Release ends
+    trackpad_scroll: bool,
+    multi_touch_active: bool,
+    held: Option<Held>,
     #[cfg(not(target_arch = "wasm32"))]
-    wayland: Option<wayland::Listener>, // None on X11 and macOS, or if the compositor lacks the protocol
+    wayland: Option<wayland::Listener>,
 }
 
 impl Gestures {
@@ -67,21 +43,18 @@ impl Gestures {
         let _ = cc;
         Gestures {
             trackpad_scroll: false,
-            touch_gesture: false,
+            multi_touch_active: false,
             held: None,
             #[cfg(not(target_arch = "wasm32"))]
             wayland,
         }
     }
 
-    // The gesture of this frame on `view`, the response of the full-window 3D view (sensing drags).
     pub fn update(&mut self, view: &egui::Response) -> Gesture {
         let hovered = view.hovered();
         let (scroll, mut zoom, lifted, pressed, multi_touch, touching) = view.ctx.input(|i| {
-            // winit reports wheel notches as line deltas and trackpads as point deltas. egui smooths both into
-            // smooth_scroll_delta, which goes on for a few frames after the events stop, so remember which kind the
-            // latest event was.
-            let mut lifted = false; // a trackpad scroll ended (fingers lifted) this frame
+            // smooth_scroll_delta goes on for a few frames after the events stop, so remember the latest kind.
+            let mut lifted = false;
             for e in &i.events {
                 if let egui::Event::MouseWheel { unit, phase, .. } = e {
                     self.trackpad_scroll = *unit == egui::MouseWheelUnit::Point;
@@ -108,33 +81,35 @@ impl Gestures {
         #[cfg(target_arch = "wasm32")]
         let touched = false;
 
-        // Touchscreen: one finger orbits, two pan and pinch. egui also reports the first finger as a primary drag, so
-        // once a second finger lands that drag is ignored until every finger lifts: the finger left behind after a
-        // pinch does not orbit.
-        let second_finger = multi_touch.is_some() && !self.touch_gesture;
+        // egui also reports the first finger as a primary drag: ignore it until every finger lifts.
+        let second_finger = multi_touch.is_some() && !self.multi_touch_active;
         if multi_touch.is_some() {
-            self.touch_gesture = true;
+            self.multi_touch_active = true;
         } else if !touching {
-            self.touch_gesture = false;
+            self.multi_touch_active = false;
         }
-        let primary = view.dragged_by(egui::PointerButton::Primary) && !self.touch_gesture;
+        let primary = view.dragged_by(egui::PointerButton::Primary) && !self.multi_touch_active;
         let secondary = view.dragged_by(egui::PointerButton::Secondary)
             || view.dragged_by(egui::PointerButton::Middle);
 
-        // Scroll and pinch act only over the view. Like Blender: a trackpad's scroll orbits, a mouse wheel zooms.
+        // Like Blender: a trackpad's scroll orbits, a mouse wheel zooms.
+        // Browsers apply their own scroll scaling and acceleration on top of the compositor's.
+        let trackpad_scale = if cfg!(target_arch = "wasm32") {
+            0.5
+        } else {
+            1.0
+        };
         let (orbit_scroll, wheel) = match hovered {
             false => (egui::Vec2::ZERO, 0.0),
-            true if self.trackpad_scroll => (scroll * TRACKPAD_SCALE, 0.0),
+            true if self.trackpad_scroll => (scroll * trackpad_scale, 0.0),
             true => (egui::Vec2::ZERO, scroll.y),
         };
         zoom = if hovered {
-            zoom * (WHEEL_ZOOM * wheel).exp()
+            zoom * (0.003 * wheel).exp()
         } else {
             1.0
         };
 
-        // Pressing in the view catches it, as does a second finger, or fingers touching down on the touchpad (as
-        // they stop kinetic scrolling elsewhere).
         if second_finger || touched || (hovered && pressed) {
             self.held = None;
             return Gesture::Catch;

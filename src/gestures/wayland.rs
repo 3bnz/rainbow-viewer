@@ -1,5 +1,3 @@
-// Wayland trackpad pinch and hold, which winit 0.30 does not report. A listener on its own event queue over winit's
-// connection; the parent module reads it once per frame.
 /// NOTE: All of this crap is only needed for wayland multitouch gesture support and should be dropped, once `egui` updates to `winit 0.31` (in beta as of writing). Also remember to remove the deps - `wayland-*`
 use std::sync::{Arc, Mutex};
 
@@ -18,20 +16,18 @@ use wayland_protocols::wp::pointer_gestures::zv1::client::{
 };
 
 struct Shared {
-    zoom: f32,     // pinch zoom factor since the last take; 1.0 = no pinch
-    touched: bool, // a hold gesture began (fingers touched down) since the last take
+    zoom: f32,
+    touched: bool,
 }
 
 #[derive(Clone)]
 pub struct Listener(Arc<Mutex<Shared>>);
 
 impl Listener {
-    // Pinch zoom factor since the last call; 1.0 = no pinch.
     pub fn take_zoom(&self) -> f32 {
         std::mem::replace(&mut self.0.lock().unwrap().zoom, 1.0)
     }
 
-    // Whether fingers touched down on the touchpad since the last call.
     pub fn take_touched(&self) -> bool {
         std::mem::take(&mut self.0.lock().unwrap().touched)
     }
@@ -44,7 +40,6 @@ struct State {
     ctx: egui::Context,
 }
 
-// Starts listening on a Wayland display; None elsewhere (X11) or if the compositor lacks the protocol.
 pub fn start(display: RawDisplayHandle, ctx: egui::Context) -> Option<Listener> {
     let RawDisplayHandle::Wayland(handle) = display else {
         return None;
@@ -55,7 +50,6 @@ pub fn start(display: RawDisplayHandle, ctx: egui::Context) -> Option<Listener> 
     let (globals, mut queue) = registry_queue_init::<State>(&conn).ok()?;
     let qh = queue.handle();
     let gestures: ZwpPointerGesturesV1 = globals.bind(&qh, 1..=3, ()).ok()?;
-    // Each seat announces its capabilities on bind; gesture objects are created per pointer (see Dispatch below).
     for global in globals
         .contents()
         .clone_list()
@@ -95,8 +89,7 @@ impl Dispatch<wl_seat::WlSeat, ()> for State {
         _: &Connection,
         qh: &QueueHandle<Self>,
     ) {
-        // Our own wl_pointer next to winit's; it is only needed to create the gesture objects. Hold gestures
-        // need version 3 of the protocol.
+        // Our own wl_pointer next to winit's, only to create the gesture objects.
         if let wl_seat::Event::Capabilities {
             capabilities: wayland_client::WEnum::Value(caps),
         } = event
@@ -141,7 +134,6 @@ impl Dispatch<ZwpPointerGestureHoldV1, ()> for State {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        // Only the touch-down matters: the end (fingers lifted or started moving) changes nothing.
         if let zwp_pointer_gesture_hold_v1::Event::Begin { .. } = event {
             state.shared.0.lock().unwrap().touched = true;
             state.ctx.request_repaint();

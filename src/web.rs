@@ -1,23 +1,21 @@
-// Browser: there is no file to watch. The page starts with the bundled example model, and a .3mf file dropped
-// onto the page replaces it.
-
-use crate::{App, Mesh, parse, render};
+use crate::{App, Mesh, render};
 use eframe::egui;
 use eframe::wasm_bindgen::JsCast;
 use std::sync::Mutex;
 
-// Browsers read a dropped file asynchronously: a task reads and parses it, then leaves the result here for the next
-// frame. Only one thread exists, so the Mutex is never contended.
+// Mutex only because a static must be Sync.
 #[derive(Default)]
 pub struct Platform(Mutex<Option<Result<Mesh, String>>>);
 
 impl Platform {
-    // Starts reading the last file dropped onto the page this frame, if any; returns the newest finished read.
     pub fn latest_reload(&self, ctx: &egui::Context) -> Option<Result<Mesh, String>> {
         if let Some(file) = ctx.input(|i| i.raw.dropped_files.last().cloned()) {
             let ctx = ctx.clone();
             wasm_bindgen_futures::spawn_local(async move {
-                let mesh = file.bytes_async().await.and_then(|b| parse(&b));
+                let mesh = file
+                    .bytes_async()
+                    .await
+                    .and_then(|b| Mesh::try_from(&b[..]));
                 *crate::fixed().platform.0.lock().unwrap() = Some(mesh);
                 ctx.request_repaint();
             });
@@ -31,7 +29,7 @@ pub fn report(msg: &str) {
 }
 
 pub fn main() {
-    let mesh = parse(include_bytes!("../models/model.3mf")).expect("bundled model");
+    let mesh = Mesh::try_from(&include_bytes!("../models/model.3mf")[..]).expect("bundled model");
     wasm_bindgen_futures::spawn_local(async move {
         let canvas = web_sys::window()
             .and_then(|w| w.document())

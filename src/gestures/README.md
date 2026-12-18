@@ -71,7 +71,7 @@ flowchart LR
     e_multi -->|"second finger lands"| catch
     l_hold -->|"fingers touch down"| catch
     e_multi -->|"translation_delta"| panzoom
-    e_prim -->|"drag_delta, unless touch_gesture"| orbit
+    e_prim -->|"drag_delta, unless multi_touch_active"| orbit
     e_sec -->|"drag_delta"| panzoom
     e_scroll --> u_tp
     u_tp -->|"yes, × 0.5 on web"| orbit
@@ -107,7 +107,7 @@ So orbit and pan never happen together, and zooming while orbiting is ignored.
 | Field | Purpose |
 |---|---|
 | `trackpad_scroll` | Whether the latest scroll came from a trackpad (`MouseWheelUnit::Point`) or a wheel. Only the events carry the unit, but egui's smoothed scroll goes on for a few frames after them. |
-| `touch_gesture` | A second finger landed and not every finger has lifted since. The frame it is set is a `Catch`. While it's set, the primary drag that egui reports for the first finger is ignored, so the finger left behind after a pinch doesn't orbit. |
+| `multi_touch_active` | A second finger landed and not every finger has lifted since. The frame it is set is a `Catch`. While it's set, the primary drag that egui reports for the first finger is ignored, so the finger left behind after a pinch doesn't orbit. |
 | `held` | Whether a drag, trackpad scroll or pan is in progress, and which. It is set by the gesture that moves the view and cleared by `Catch` or `Release`. Each kind ends its own way: a drag when the primary drag stops, a scroll when the wheel phase is `End`, a pan when there's neither a two-finger touch nor a secondary or middle drag. A `Release` that loses to a `Catch` is never needed, as the `Catch` clears `held` too. |
 | `wayland` | The listener, native only. `None` on X11 and macOS, or when the compositor lacks the protocol. |
 

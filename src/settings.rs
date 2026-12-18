@@ -1,18 +1,15 @@
-// Display settings: the user-adjustable Configuration and the panel that edits it (shown in the eye button's popup).
-
 use eframe::egui;
 
-// User-adjustable display settings, edited in the settings panel.
 pub struct Configuration {
     pub show_axes: bool,
-    pub show_mesh: bool,       // white triangle edges over the faces
-    pub show_dimensions: bool, // min/max dots and coordinates on the axes
-    pub shadow: f32, // shading strength: 0 = flat colors .. 1 = faces turned away from the light go fully black
+    pub show_mesh: bool,
+    pub show_dimensions: bool,
+    pub shadow: f32,
     pub lightness: f32,
     pub chroma: f32,
     pub opacity: f32,
     pub peels: i32,
-    pub msaa: bool, // 4× multisampling of the 3D view (peeled per sample)
+    pub msaa: bool,
 }
 
 impl Default for Configuration {
@@ -31,7 +28,6 @@ impl Default for Configuration {
     }
 }
 
-// Contents of the settings popup. The statistics (frame rate, triangle count) are read-only.
 pub fn show(
     ui: &mut egui::Ui,
     config: &mut Configuration,
@@ -89,12 +85,8 @@ pub fn show(
     });
 }
 
-// Settings panel in the "inset grouped" style: each group is a small heading above a rounded inset box whose
-// rows are separated by lines. A row has the setting name on the left and its controls right-aligned. Every box
-// has the same fixed width (the popup sizes to it), so there is no column measuring: controls are laid out right
-// to left from the box's right edge, which is also why a row's controls must be added rightmost first.
-const SETTINGS_WIDTH: f32 = 260.0; // content width of each group box
-const SETTINGS_ROW_HEIGHT: f32 = 28.0;
+// Rows lay out their controls right to left, so add them rightmost first.
+const SETTINGS_WIDTH: f32 = 260.0;
 
 struct Group<'a> {
     ui: &'a mut egui::Ui,
@@ -106,7 +98,7 @@ impl Group<'_> {
         if !std::mem::take(&mut self.first) {
             self.ui.separator();
         }
-        let size = egui::vec2(SETTINGS_WIDTH, SETTINGS_ROW_HEIGHT);
+        let size = egui::vec2(SETTINGS_WIDTH, 28.0);
         self.ui.allocate_ui_with_layout(
             size,
             egui::Layout::left_to_right(egui::Align::Center),
@@ -125,7 +117,7 @@ impl Group<'_> {
 fn group(ui: &mut egui::Ui, title: &str, add_rows: impl FnOnce(&mut Group)) {
     ui.add_space(6.0);
     ui.horizontal(|ui| {
-        ui.add_space(4.0); // leading padding, insetting the heading towards the box's content
+        ui.add_space(4.0);
         ui.label(egui::RichText::new(title).weak());
     });
     ui.add_space(2.0);
@@ -135,20 +127,17 @@ fn group(ui: &mut egui::Ui, title: &str, add_rows: impl FnOnce(&mut Group)) {
         .inner_margin(egui::Margin::symmetric(10, 2))
         .show(ui, |ui| {
             ui.set_width(SETTINGS_WIDTH);
-            ui.spacing_mut().item_spacing.y = 0.0; // rows are spaced by their height and the separators' own spacing
+            ui.spacing_mut().item_spacing.y = 0.0;
             add_rows(&mut Group { ui, first: true });
         });
 }
 
-// Segmented control: toggle buttons 4px apart, exactly one selected; a click selects its value. Rows lay out
-// controls right to left, placing the first button rightmost, so the buttons are added in reverse. Each segment is
-// at least as wide as the sliders' number boxes (a DragValue's minimum width, interact_size.x).
 fn segmented<T: PartialEq, const N: usize>(
     ui: &mut egui::Ui,
     value: &mut T,
     options: [(T, &str); N],
 ) {
-    ui.spacing_mut().item_spacing.x = 4.0; // gap between segments
+    ui.spacing_mut().item_spacing.x = 4.0;
     for (option, label) in options.into_iter().rev() {
         let button = egui::Button::selectable(*value == option, label)
             .min_size(egui::vec2(ui.spacing().interact_size.x, 0.0));
@@ -158,9 +147,7 @@ fn segmented<T: PartialEq, const N: usize>(
     }
 }
 
-// Slider and its number box for a right-to-left row: egui's Slider lays its value box out in the parent's
-// direction (it would land left of the rail), so the box is a separate DragValue added first (rightmost) and the
-// rail is a Slider without its value. Floats show 2 decimals; dragging the box sweeps the range in ~200 px.
+// egui's Slider would put its value box left of the rail here, so the box is a separate DragValue.
 fn slider<N: egui::emath::Numeric>(
     ui: &mut egui::Ui,
     value: &mut N,
@@ -177,7 +164,6 @@ fn slider<N: egui::emath::Numeric>(
     ui.add(egui::Slider::new(value, range).show_value(false));
 }
 
-// Integer with comma thousands separators, e.g. 1234567 -> "1,234,567".
 fn thousands(n: u64) -> String {
     let digits = n.to_string();
     let mut out = String::new();

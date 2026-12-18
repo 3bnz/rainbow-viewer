@@ -1,5 +1,6 @@
 mod gestures;
 mod gizmo;
+mod mesh;
 #[cfg(not(target_arch = "wasm32"))]
 mod native;
 mod render;
@@ -13,56 +14,37 @@ use glam::{
     Quat, Vec2, Vec3,
     camera::rh::{proj::directx, view::look_at_mat4},
 };
+use mesh::{AXIS_COLORS, Mesh, Model};
 #[cfg(not(target_arch = "wasm32"))]
 use native::{Platform, report};
-use palette::{IntoColor, Oklab, Oklch, Srgb};
+use palette::{IntoColor, Oklab, Oklch};
 use render::Renderer;
 use settings::Configuration;
-use std::io::Read;
 use std::sync::OnceLock;
 #[cfg(target_arch = "wasm32")]
 use web::{Platform, report};
 
-const FOV: f32 = 0.5; // vertical field of view in radians; ortho uses the same visible height at the target
-const ANIM_SECS: f64 = 0.4; // duration of button-triggered camera transitions
-const ARROW_STEP: f32 = std::f32::consts::PI / 12.0; // 15°: orbit per arrow key tap
-const HOLD_SECS: f64 = 0.25; // an arrow key held at least this long orbits continuously instead of stepping
-const ORBIT_SPEED: f32 = std::f32::consts::FRAC_PI_2; // 90°/s: continuous orbit while an arrow key is held
-// An axis line pointing (nearly) straight at the camera degenerates to a dot or a stub, so it fades out: hidden
-// within AXIS_HIDE_DEG of the view direction, fading in up to AXIS_SHOW_DEG, fully visible beyond.
+const VERTICAL_FOV: f32 = 0.5;
+const ARROW_STEP: f32 = std::f32::consts::PI / 12.0;
+const ARROW_HOLD_SECS: f64 = 0.25;
+const ARROW_ORBIT_SPEED: f32 = std::f32::consts::FRAC_PI_2;
 const AXIS_HIDE_DEG: f32 = 5.0;
-const AXIS_SHOW_DEG: f32 = 10.0;
-// Length of each half-axis from the origin to where it has faded to transparent, in model radii (half the diagonal
-// of the box spanning the model and the origin, so the model's extent along any axis is at most 2).
-const AXIS_LENGTH: f32 = 3.0;
-const ORBIT_PER_POINT: f32 = 0.008; // radians of orbit per point of drag or trackpad scroll
-// Camera motion physics (see Motion). Everything integrates in closed form over the real elapsed time, not frame
-// counts, so coasting distance and settle time are the same at any (or an uneven) frame rate.
-const MOMENTUM_DECAY: f32 = 4.0; // 1/s: coasting angular velocity scales by exp(-MOMENTUM_DECAY * seconds)
-const MOMENTUM_SMOOTH: f32 = 0.05; // s: time constant of the low-pass filter on the measured input velocity
-const MOMENTUM_STALE: f64 = 0.08; // s: input resting this long before release means no momentum
-const MOMENTUM_MIN: f32 = 0.15; // rad/s: coasting slower than this stops
-const SPRING_K: f32 = 15.0; // 1/s: natural frequency of the springs to a view and to the projection
-// Damping ratio of the springs to a view: below 1 they overshoot once a little and settle back. Overshoot is
-// exp(-pi zeta / sqrt(1 - zeta^2)): 0.75 gives about 3%, settling in about 0.5 s.
+const ORBIT_PER_POINT: f32 = 0.008;
+const MOMENTUM_DECAY: f32 = 4.0;
+const MOMENTUM_STALE: f64 = 0.08;
+const SPRING_K: f32 = 15.0;
+// Below 1 overshoots once: 0.75 gives about 3%, settling in about 0.5 s.
 const VIEW_DAMPING: f32 = 0.75;
-// Highlight of the Reset and display-settings buttons: neutral gray at the axis colors' OKLCH lightness 0.6.
 const HIGHLIGHT_GRAY: egui::Color32 = egui::Color32::from_gray(128);
 
-// Where the camera is and what it looks at (the projection is separate: Camera::ortho). All fields are plain
-// floats that add, subtract and scale component-wise, so the same struct also serves as a velocity (per second)
-// and as a difference between views, and every animation (springs, coasting, catching, direct input) treats all
-// of them alike.
-// The orientation is a turntable: yaw around world Z, then pitch around the camera's right axis (0 = looking
-// straight down, pi/2 = level, pi = straight up). There is no roll, so world Z always stays vertical on screen
-// (upside down when pitched past the pole); every preset view is exactly such a pair. Both angles are kept wrapped
-// to (-pi, pi].
+// Turntable: yaw around world Z, then pitch (0 = looking straight down, pi = straight up), no roll. Also
+// serves as a velocity and as a difference between views.
 #[derive(Clone, Copy, PartialEq, Default)]
 struct View {
     yaw: f32,
     pitch: f32,
-    pan: Vec2, // target offset from the model center in the camera's screen plane (right, up), world units
-    zoom: f32, // ln of the distance from the target to the eye (of the perspective view)
+    pan: Vec2,
+    log_dist: f32,
 }
 
 impl std::ops::Add for View {
@@ -72,7 +54,7 @@ impl std::ops::Add for View {
             yaw: self.yaw + o.yaw,
             pitch: self.pitch + o.pitch,
             pan: self.pan + o.pan,
-            zoom: self.zoom + o.zoom,
+            log_dist: self.log_dist + o.log_dist,
         }
     }
 }
@@ -91,27 +73,24 @@ impl std::ops::Mul<f32> for View {
             yaw: self.yaw * s,
             pitch: self.pitch * s,
             pan: self.pan * s,
-            zoom: self.zoom * s,
+            log_dist: self.log_dist * s,
         }
     }
 }
 
 impl View {
-    // Camera space (x right, y up, z back) to world.
     fn rot(&self) -> Quat {
         Quat::from_rotation_z(self.yaw) * Quat::from_rotation_x(self.pitch)
     }
 
     fn dist(&self) -> f32 {
-        self.zoom.exp()
+        self.log_dist.exp()
     }
 
-    // The point the camera looks at and orbits around, for a model centered at `center`.
     fn target(&self, center: Vec3) -> Vec3 {
         center + self.rot() * self.pan.extend(0.0)
     }
 
-    // The same view with the angles wrapped to (-pi, pi]; applied after every change of the angles.
     fn wrapped(self) -> View {
         View {
             yaw: wrap_angle(self.yaw),
@@ -120,25 +99,20 @@ impl View {
         }
     }
 
-    // self - to, with the angle differences wrapped: the shortest way round.
     fn delta(self, to: View) -> View {
         (self - to).wrapped()
     }
 
-    // One norm over all fields, for thresholds. Pan is divided by `scale` (the model size) to make it unitless.
-    fn size(&self, scale: f32) -> f32 {
-        let p = self.pan / scale.max(1e-6);
-        (self.yaw.powi(2) + self.pitch.powi(2) + p.length_squared() + self.zoom.powi(2)).sqrt()
+    fn size(&self, model_radius: f32) -> f32 {
+        let p = self.pan / model_radius.max(1e-6);
+        (self.yaw.powi(2) + self.pitch.powi(2) + p.length_squared() + self.log_dist.powi(2)).sqrt()
     }
 
-    // One step over dt of the damped spring towards `to`, from this view moving at `vel`; returns the new view
-    // and velocity. Every field springs separately, the angles the shortest way round.
     fn interpolate(self, vel: View, to: View, dt: f32) -> (View, View) {
         let (x, v) = spring_step(self.delta(to), vel, VIEW_DAMPING, dt);
         ((to + x).wrapped(), v)
     }
 
-    // Coasting over dt at `vel` with exponential decay: the view moves by vel * (1 - e^(-c dt)) / c.
     fn coast(self, vel: View, dt: f32) -> (View, View) {
         let decay = (-MOMENTUM_DECAY * dt).exp();
         (
@@ -148,10 +122,9 @@ impl View {
     }
 }
 
-// Angle wrapped to (-pi, pi], so springs take the shortest way round and the angles don't grow without bound.
 fn wrap_angle(a: f32) -> f32 {
     use std::f32::consts::{PI, TAU};
-    // Angles already in range are returned untouched: the arithmetic below rounds, and views compare exactly.
+    // Untouched when in range: the arithmetic below rounds, and views compare exactly.
     if a > -PI && a <= PI {
         return a;
     }
@@ -159,22 +132,21 @@ fn wrap_angle(a: f32) -> f32 {
     if w <= -PI { w + TAU } else { w }
 }
 
-// Who moves the camera. Camera::velocity is shared by all of them.
 #[derive(Clone, Copy, PartialEq)]
 enum Motion {
-    Free,         // coasting on the velocity with exponential decay (at rest when it is zero)
-    Held(Input),  // the user moves the view directly; the velocity follows the measured input rate
-    Spring(View), // damped spring to a view, starting from the current velocity
+    Free,
+    Held(Input),
+    Spring(View),
 }
 
 #[derive(Clone, Copy, PartialEq)]
 enum Input {
-    Pointer, // a gesture: drag, trackpad scroll or touch (see gestures)
+    Pointer,
     Keys,
 }
 
-// Exact step over dt of a damped spring x'' = -k^2 x - 2 zeta k x' (k = SPRING_K) towards 0, from position x and
-// velocity v. Closed form, so the motion is the same at any frame rate.
+// Closed-form step of the damped spring x'' = -k^2 x - 2 zeta k x' towards 0, so the motion is the same at any
+// frame rate.
 fn spring_step<T>(x: T, v: T, zeta: f32, dt: f32) -> (T, T)
 where
     T: Copy
@@ -185,11 +157,9 @@ where
     let k = SPRING_K;
     let e = (-zeta * k * dt).exp();
     if zeta >= 1.0 {
-        // Critically damped: x(t) = (x0 + (v0 + k x0) t) e^(-kt). (Overdamping is not used.)
         let c = v + x * k;
         return ((x + c * dt) * e, (v - c * (k * dt)) * e);
     }
-    // Underdamped: oscillates at wd = k sqrt(1 - zeta^2) inside the envelope e^(-zeta k t).
     let wd = k * (1.0 - zeta * zeta).sqrt();
     let (sin, cos) = (wd * dt).sin_cos();
     let x1 = (x * cos + (v + x * (zeta * k)) * (sin / wd)) * e;
@@ -197,12 +167,10 @@ where
     (x1, v1)
 }
 
-// Average frame rate: the frame loop pushes every frame's dt and once per second of accumulated frame time
-// update() returns the average over that second (frames / elapsed time).
 #[derive(Default)]
 struct Fps {
-    elapsed: f32, // frame time accumulated in the current second
-    frames: u32,  // frames counted in the current second
+    elapsed: f32,
+    frames: u32,
 }
 
 impl Fps {
@@ -221,23 +189,17 @@ fn smoothstep(t: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-// The live camera: eye = view.target(center) + view.rot() * z * view.dist(). `current` is what is shown now and
-// `velocity` how fast each of its fields changes, shared by all motions so handing over between inputs, coasting
-// and springs never makes the speed jump.
 struct Camera {
     current: View,
     velocity: View,
     motion: Motion,
-    // Requested projection. The drawn blend ortho_mix (0 = perspective .. 1 = orthographic, clamped to that range
-    // when drawn) springs to it on its own, whatever the motion, so toggling the projection neither interrupts a
-    // drag nor freezes half way when a drag starts.
     ortho: bool,
     ortho_mix: f32,
-    ortho_vel: f32,   // rate of ortho_mix, per second
-    last_frame: f64,  // time of the previous frame, for integrating the motion
-    animating: bool, // the previous frame was part of continuous motion (it asked for the next frame)
-    input_rate: View, // smoothed rate of the drag or trackpad scroll in progress
-    last_input: f64, // time of the last movement by drag or trackpad
+    ortho_vel: f32,
+    last_frame: f64,
+    was_animating: bool,
+    input_rate: View,
+    last_input: f64,
 }
 
 impl Camera {
@@ -250,13 +212,12 @@ impl Camera {
             ortho_mix: ortho as i32 as f32,
             ortho_vel: 0.0,
             last_frame: 0.0,
-            animating: false,
+            was_animating: false,
             input_rate: View::default(),
             last_input: f64::NEG_INFINITY,
         }
     }
 
-    // Where the camera is heading: the end of the running transition, or the current view.
     fn goal(&self) -> View {
         match self.motion {
             Motion::Spring(to) => to,
@@ -264,30 +225,25 @@ impl Camera {
         }
     }
 
-    // Whether the camera is heading to `view` with projection `ortho`, e.g. to highlight a view button.
     fn heading_to(&self, view: View, ortho: bool) -> bool {
         self.goal() == view && self.ortho == ortho
     }
 
-    // Spring to a view from the current motion; the velocity carries over, so a coasting view curves into the
-    // target.
     fn animate_to(&mut self, to: View, ortho: bool, now: f64) {
         if matches!(self.motion, Motion::Held(_)) && now - self.last_input > MOMENTUM_STALE {
-            self.velocity = View::default(); // the held input had come to rest
+            self.velocity = View::default();
         }
         self.motion = Motion::Spring(to);
         self.ortho = ortho;
     }
 
-    // A step made directly by the user. The velocity comes from the real time between movements, low-pass
-    // filtered with a time-based factor; after a pause the old velocity is stale, so it restarts from rest.
     fn move_by(&mut self, input: Input, d: View, now: f64) {
         self.current = (self.current + d).wrapped();
         let dt = (now - self.last_input) as f32;
         if dt > MOMENTUM_STALE as f32 {
             self.input_rate = View::default();
         } else if dt > 0.0 {
-            let a = 1.0 - (-dt / MOMENTUM_SMOOTH).exp();
+            let a = 1.0 - (-dt / 0.05).exp();
             self.input_rate = self.input_rate + (d * (1.0 / dt) - self.input_rate) * a;
         }
         self.last_input = now;
@@ -295,7 +251,6 @@ impl Camera {
         self.motion = Motion::Held(input);
     }
 
-    // Shift the view without changing its motion, e.g. zoom: a running spring's target moves along.
     fn nudge(&mut self, d: View) {
         self.current = (self.current + d).wrapped();
         if let Motion::Spring(to) = &mut self.motion {
@@ -303,10 +258,7 @@ impl Camera {
         }
     }
 
-    // Catch the moving view, like grabbing a spinning globe: instead of stopping dead it springs to rest a little
-    // ahead, at the view the current velocity would reach in 1/SPRING_K seconds. With critical damping that is a
-    // smooth exponential brake (x = -v/k makes the spring's linear term vanish); the underdamping adds a small
-    // settle. Springs to a view are caught the same way.
+    // Like grabbing a spinning globe: spring to rest a little ahead instead of stopping dead.
     fn catch(&mut self) {
         if matches!(self.motion, Motion::Spring(_)) || self.velocity != View::default() {
             self.motion =
@@ -314,7 +266,6 @@ impl Camera {
         }
     }
 
-    // The user lets go: coast on the current velocity, unless the input had come to rest before release.
     fn release(&mut self, input: Input, now: f64) {
         if self.motion == Motion::Held(input) {
             self.motion = Motion::Free;
@@ -324,13 +275,9 @@ impl Camera {
         }
     }
 
-    // Advance the motion to time `now`. `scale` is the model size, for the pan's tolerances.
-    // Returns whether the camera is still moving and needs another frame.
-    fn advance(&mut self, now: f64, scale: f32) -> bool {
-        // Integrate over the real time since the previous frame. Only time spent in continuous motion counts:
-        // starting from rest (frames are on demand, so the previous frame may be seconds old) the first step is
-        // zero, or a spring would finish in one frame.
-        let dt = if self.animating {
+    fn advance(&mut self, now: f64, model_radius: f32) -> bool {
+        // Frames are on demand, so the previous one may be seconds old: starting from rest the first step is zero.
+        let dt = if self.was_animating {
             (now - self.last_frame) as f32
         } else {
             0.0
@@ -340,8 +287,8 @@ impl Camera {
         match self.motion {
             Motion::Spring(to) => {
                 let (view, vel) = self.current.interpolate(self.velocity, to, dt);
-                if view.delta(to).size(scale) < 1e-4 && vel.size(scale) < 1e-3 {
-                    // Land exactly on the target, so view buttons compare equal.
+                if view.delta(to).size(model_radius) < 1e-4 && vel.size(model_radius) < 1e-3 {
+                    // Land exactly, so view buttons compare equal.
                     (self.current, self.velocity, self.motion) = (to, rest, Motion::Free);
                 } else {
                     (self.current, self.velocity) = (view, vel);
@@ -350,7 +297,7 @@ impl Camera {
             Motion::Free => {
                 let (view, vel) = self.current.coast(self.velocity, dt);
                 self.current = view;
-                self.velocity = if vel.size(scale) < MOMENTUM_MIN {
+                self.velocity = if vel.size(model_radius) < 0.15 {
                     rest
                 } else {
                     vel
@@ -358,7 +305,6 @@ impl Camera {
             }
             Motion::Held(_) => {}
         }
-        // The projection springs to its goal whatever the motion.
         let goal = self.ortho as i32 as f32;
         let (x, w) = spring_step(self.ortho_mix - goal, self.ortho_vel, VIEW_DAMPING, dt);
         (self.ortho_mix, self.ortho_vel) = if x.abs() < 1e-4 && w.abs() < 1e-3 {
@@ -366,10 +312,10 @@ impl Camera {
         } else {
             (goal + x, w)
         };
-        self.animating = matches!(self.motion, Motion::Spring(_) | Motion::Held(Input::Keys))
+        self.was_animating = matches!(self.motion, Motion::Spring(_) | Motion::Held(Input::Keys))
             || (self.motion == Motion::Free && self.velocity != rest)
             || self.ortho_mix != goal;
-        self.animating
+        self.was_animating
     }
 }
 
@@ -379,19 +325,17 @@ struct App {
     home_plus: bool, // side the Reset button last set: true = positive axes towards the camera
     config: Configuration,
     fps_counter: Fps,
-    fps: Option<f32>, // last average frame rate published by fps_counter; None until the first second has passed
-    arrow_start: [Option<f64>; 4], // when each arrow key (left, right, up, down) went down; None = not held
-    gestures: Gestures, // pointer, trackpad and touch input, turned into one gesture per frame
+    fps: Option<f32>,
+    arrow_start: [Option<f64>; 4], // left, right, up, down
+    gestures: Gestures,
 }
 
-// App state that is set up once at startup and never changes afterwards. It lives in a static OnceLock, which is set
-// exactly once and then only hands out shared references, so it can be neither modified nor replaced. Being static,
-// it is never dropped, so the file watcher stays alive for the whole process.
+// Static, so never dropped: the file watcher stays alive for the whole process.
 struct Fixed {
-    platform: Platform, // model reloads, see native.rs / web.rs
+    platform: Platform,
     icons: Icons,
-    axis_colors: [egui::Color32; 6], // +X -X +Y -Y +Z -Z, see axis_colors()
-    msaa_supported: bool, // per-sample shading is available (not on the GL fallback), so MSAA can be offered
+    axis_colors: [egui::Color32; 6], // +X -X +Y -Y +Z -Z
+    msaa_supported: bool,
 }
 
 static FIXED: OnceLock<Fixed> = OnceLock::new();
@@ -400,7 +344,6 @@ fn fixed() -> &'static Fixed {
     FIXED.get().expect("FIXED not initialized")
 }
 
-// Button icons, built once; egui caches each rasterized SVG as a texture per URI and size.
 struct Icons {
     home: egui::Image<'static>,
     ortho: egui::Image<'static>,
@@ -411,8 +354,7 @@ struct Icons {
 
 impl Icons {
     fn new() -> Self {
-        // The assets stroke with currentColor, which resvg renders black; draw them white so the button tint
-        // (image_tint_follows_text_color) gives them the text color.
+        // resvg renders currentColor black; white lets the button tint it.
         fn load(name: &str, svg: &str) -> egui::Image<'static> {
             egui::Image::from_bytes(
                 format!("bytes://{name}.svg"),
@@ -438,17 +380,12 @@ impl Icons {
     }
 }
 
-// Fraction of a button-triggered camera transition (ANIM_SECS, smoothstep) towards `value`, as egui animation
-// state under `id`; used so highlights fade in step with the camera.
 fn animate(ui: &egui::Ui, id: egui::Id, value: bool) -> f32 {
     ui.ctx()
-        .animate_bool_with_time_and_easing(id, value, ANIM_SECS as f32, smoothstep)
+        .animate_bool_with_time_and_easing(id, value, 0.4, smoothstep)
 }
 
-// Icon button. The button is exactly the SVG's own size (rasterized at that size × pixels_per_point); the SVGs
-// include their padding, so the button adds none. The SVGs are drawn white: unselected, the icon is tinted
-// with the widget text color on the normal fill; selected, it is pure white on the highlight color. Selection
-// fades between the two like a camera transition.
+// The SVGs include their padding, so the button adds none.
 fn icon_button(
     ui: &mut egui::Ui,
     icon: &egui::Image<'static>,
@@ -458,7 +395,6 @@ fn icon_button(
 ) -> egui::Response {
     let id = ui.next_auto_id();
     let t = animate(ui, id.with("highlight"), selected);
-    // Unselected look for the button's current hover/press state (from last frame's response, as egui does).
     let visuals = ui
         .ctx()
         .read_response(id)
@@ -484,9 +420,7 @@ fn icon_button(
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
-        // Apply the newest model from the file watcher (or a file dropped on the web page). A failed load (e.g. a
-        // half-written file) keeps the current model; the write that completes it triggers another load. The
-        // camera stays where it is.
+        // A failed load (e.g. a half-written file) keeps the current model; the write completing it reloads again.
         if let Some(result) = fixed().platform.latest_reload(ui.ctx()) {
             match result {
                 Ok(mesh) => {
@@ -506,20 +440,15 @@ impl eframe::App for App {
         if let Some(fps) = self.fps_counter.update(ui.input(|i| i.unstable_dt)) {
             self.fps = Some(fps);
         }
-        // Keys 1, 2, 3 click the gizmo's positive X, Y, Z spheres and 4, 5 press the buttons (Reset, projection),
-        // unless a text field has focus.
         use egui::Key::*;
         let typing = ui.ctx().egui_wants_keyboard_input();
         let shortcut = ui.input(|i| [Num4, Num5].map(|k| !typing && i.key_pressed(k)));
         let axis_key = ui.input(|i| [Num1, Num2, Num3].map(|k| !typing && i.key_pressed(k)));
-        // Arrow keys orbit in the same directions as dragging the view: left/right yaw around world Z, up/down pitch
-        // around the camera's right axis. A tap (released within HOLD_SECS) steps ARROW_STEP on key-up; steps are
-        // added to the goal, so taps made during a transition accumulate instead of being lost. Holding longer
-        // orbits continuously at ORBIT_SPEED until release, with no step on release. OS key repeat is ignored: the
-        // press time is recorded once and repeats find it already set.
+        // A tap steps on key-up, added to the goal so taps during a transition accumulate. Holding past ARROW_HOLD_SECS
+        // orbits continuously instead. OS key repeat is ignored.
         let (mut tap, mut hold) = ([false; 4], [false; 4]);
-        let mut wait: Option<f64> = None; // time until the earliest pending hold starts
-        let mut hold_start = f64::INFINITY; // when the earliest current hold began orbiting
+        let mut wait: Option<f64> = None;
+        let mut hold_start = f64::INFINITY;
         ui.input(|i| {
             for (j, k) in [ArrowLeft, ArrowRight, ArrowUp, ArrowDown]
                 .into_iter()
@@ -535,17 +464,17 @@ impl eframe::App for App {
                 }
                 let Some(t0) = *start else { continue };
                 if i.key_released(k) {
-                    tap[j] = now - t0 < HOLD_SECS;
+                    tap[j] = now - t0 < ARROW_HOLD_SECS;
                     *start = None;
                 } else if !i.key_down(k) {
-                    *start = None; // release lost (e.g. focus change): drop it without a step
-                } else if now - t0 >= HOLD_SECS {
+                    *start = None; // release lost, e.g. on focus change
+                } else if now - t0 >= ARROW_HOLD_SECS {
                     hold[j] = true;
-                    hold_start = hold_start.min(t0 + HOLD_SECS);
+                    hold_start = hold_start.min(t0 + ARROW_HOLD_SECS);
                 } else {
-                    wait = Some(
-                        wait.map_or(HOLD_SECS - (now - t0), |w| w.min(HOLD_SECS - (now - t0))),
-                    );
+                    wait = Some(wait.map_or(ARROW_HOLD_SECS - (now - t0), |w| {
+                        w.min(ARROW_HOLD_SECS - (now - t0))
+                    }));
                 }
             }
         });
@@ -567,11 +496,10 @@ impl eframe::App for App {
             self.camera.animate_to((goal + step).wrapped(), ortho, now);
         }
         if hold.contains(&true) {
-            // Orbit for the real time since the previous frame, but not from before the hold began.
             let (yaw, pitch) = dir(hold);
             let rates = View {
-                yaw: -yaw * ORBIT_SPEED,
-                pitch: pitch * ORBIT_SPEED,
+                yaw: -yaw * ARROW_ORBIT_SPEED,
+                pitch: pitch * ARROW_ORBIT_SPEED,
                 ..View::default()
             };
             let cam = &mut self.camera;
@@ -588,7 +516,6 @@ impl eframe::App for App {
                     .request_repaint_after(std::time::Duration::from_secs_f64(w));
             }
         }
-        // Buttons float on a higher layer, so they draw and take input above the full-window 3D view.
         egui::Area::new("buttons".into())
             .fixed_pos(egui::pos2(8.0, 8.0))
             .show(ui.ctx(), |ui| {
@@ -599,8 +526,7 @@ impl eframe::App for App {
                     } else {
                         "Reset view, positive axes away from camera (4)"
                     };
-                    // Highlighted while the camera is heading exactly to the current home view.
-                    let fit = fit_zoom(&self.model);
+                    let fit = fit_log_dist(&self.model);
                     let active = self
                         .camera
                         .heading_to(home_view(self.home_plus, fit), false);
@@ -626,8 +552,7 @@ impl eframe::App for App {
 
                     let settings = egui::Id::new("settings");
                     let settings_open = egui::Popup::is_id_open(ui.ctx(), settings);
-                    // While the panel is open, render continuously so its FPS reading measures real rendering speed
-                    // (and setting changes can be judged by it), not just on-demand frames.
+                    // Render continuously while open, so the FPS reading measures real rendering speed.
                     if settings_open {
                         ui.ctx().request_repaint();
                     }
@@ -640,7 +565,7 @@ impl eframe::App for App {
                     );
                     egui::Popup::from_toggle_button_response(&response)
                         .id(settings)
-                        .gap(8.0) // between the eye button's bottom and the panel
+                        .gap(8.0)
                         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                         .show(|ui| {
                             settings::show(
@@ -658,17 +583,15 @@ impl eframe::App for App {
             let response = ui.allocate_rect(rect, egui::Sense::drag());
             let aspect = rect.width() / rect.height();
 
-            // Half of the visible height at the target; FOV applies to the narrower window side.
-            let half_height = |view: &View| view.dist() * (FOV / 2.0).tan() / aspect.min(1.0);
+            // VERTICAL_FOV applies to the narrower window side.
+            let half_height =
+                |view: &View| view.dist() * (VERTICAL_FOV / 2.0).tan() / aspect.min(1.0);
             let h = half_height(&self.camera.current);
-            // Drags and scrolls move the content the way the pointer or fingers go (with natural scrolling, the
-            // compositor's setting decides the direction, as in Blender). A release coasts if still moving.
             match self.gestures.update(&response) {
                 Gesture::None => {}
                 Gesture::Catch => self.camera.catch(),
                 Gesture::Orbit { delta } => self.camera.move_by(Input::Pointer, orbit(delta), now),
                 Gesture::PanZoom { pan, zoom } => {
-                    // Panning moves the target with the pointer: the model follows it on screen.
                     if pan != egui::Vec2::ZERO {
                         let pan = View {
                             pan: Vec2::new(-pan.x, pan.y) * 2.0 * h / rect.height(),
@@ -677,7 +600,7 @@ impl eframe::App for App {
                         self.camera.move_by(Input::Pointer, pan, now);
                     }
                     self.camera.nudge(View {
-                        zoom: -zoom.ln(),
+                        log_dist: -zoom.ln(),
                         ..View::default()
                     });
                 }
@@ -688,8 +611,7 @@ impl eframe::App for App {
                 ui.ctx().request_repaint();
             }
 
-            // Projection blend as a dolly zoom: the field of view shrinks towards zero while the eye backs off
-            // so the visible height at the target stays h; at (nearly) zero it becomes a true orthographic view.
+            // Projection blend as a dolly zoom, keeping the visible height at the target.
             let view = self.camera.current;
             let (rot, target, dist, h) = (
                 view.rot(),
@@ -705,8 +627,7 @@ impl eframe::App for App {
                     directx::orthographic(-h * aspect, h * aspect, -h, h, -far, far),
                 )
             } else {
-                // Near/far planes stay at the same world positions as in the plain perspective view. During the
-                // bounce past perspective the eye is closer than dist, so keep the near plane in front of it.
+                // During the bounce past perspective the eye is closer than dist: keep the near plane in front of it.
                 let eye_dist = h / half_fov.tan();
                 let back = eye_dist - dist;
                 (
@@ -722,20 +643,16 @@ impl eframe::App for App {
             let view = look_at_mat4(target + rot * Vec3::Z * eye_dist, target, rot * Vec3::Y);
             let mvp = proj * view;
             let light = rot * Vec3::new(0.3, 0.5, 1.0).normalize();
-            // Direction colors share lightness and chroma and differ only in OKLCH hue, 60° apart
-            // (order +X red, +Y green, +Z blue, -X cyan, -Y magenta, -Z yellow); passed to the shader as Oklab.
+            // Order +X +Y +Z -X -Y -Z, unlike AXIS_COLORS.
             let lab = [29.0, 149.0, 269.0, 209.0, 329.0, 89.0].map(|hue| {
                 let lab: Oklab =
                     Oklch::new(self.config.lightness, self.config.chroma, hue).into_color();
                 [lab.l, lab.a, lab.b, 0.0]
             });
-            // Opacity of each axis from its angle to the view direction (lines: either end pointing at the camera).
             let forward = rot * Vec3::Z;
             let axis_fade = [0, 1, 2].map(|i| {
                 let deg = forward[i].abs().min(1.0).acos().to_degrees();
-                smoothstep(
-                    ((deg - AXIS_HIDE_DEG) / (AXIS_SHOW_DEG - AXIS_HIDE_DEG)).clamp(0.0, 1.0),
-                )
+                smoothstep(((deg - AXIS_HIDE_DEG) / (10.0 - AXIS_HIDE_DEG)).clamp(0.0, 1.0))
             });
             let uniforms = render::Uniforms {
                 mvp: mvp.to_cols_array(),
@@ -744,8 +661,8 @@ impl eframe::App for App {
                 shadow: self.config.shadow,
                 viewport: [0.0; 2],
                 alpha: self.config.opacity,
-                mesh: 0.0,
-                axis: 0.0,
+                mesh_half_width: 0.0,
+                axis_half_width: 0.0,
                 axis_fade,
             };
             let callback = render::Frame {
@@ -758,9 +675,6 @@ impl eframe::App for App {
             };
             ui.painter()
                 .add(egui_wgpu::Callback::new_paint_callback(rect, callback));
-            // Min/max of the model along each axis: a dot on the axis line plus its coordinate, drawn over the 3D view.
-            // Each label sits on the outer side of its dot along the axis on screen: the min label before the min dot
-            // (towards -axis), the max label after the max dot (towards +axis).
             let to_screen = |p: Vec3| {
                 let clip = mvp * p.extend(1.0);
                 (clip.w > 0.0).then(|| {
@@ -772,7 +686,6 @@ impl eframe::App for App {
                 })
             };
             let font = egui::FontId::monospace(14.0);
-            // They belong to the axis, so they fade with it, colored like the half-axis they sit on.
             for i in (0..3).filter(|&i| self.config.show_dimensions && axis_fade[i] > 0.0) {
                 for (v, sign) in [
                     (self.model.bounds[0][i], -1.0),
@@ -783,7 +696,6 @@ impl eframe::App for App {
                     let half = 2 * i + (v < 0.0) as usize;
                     let color = fixed().axis_colors[half].gamma_multiply(axis_fade[i]);
                     ui.painter().circle_filled(pos, 4.0, color);
-                    // Screen direction of the axis at the dot; falls back to up-right when it points at the viewer.
                     let dir = to_screen(p + Vec3::AXES[i] * self.model.radius * 0.01)
                         .map(|q| (q - pos) * sign)
                         .filter(|d| d.length() > 1e-3)
@@ -792,17 +704,12 @@ impl eframe::App for App {
                         ui.painter()
                             .layout_no_wrap(format!("{v:.2}"), font.clone(), color);
                     let size = galley.size();
-                    // Push the label's center out until its box clears the dot by 6px along dir.
                     let reach = 6.0 + (dir.x.abs() * size.x + dir.y.abs() * size.y) / 2.0;
                     ui.painter()
                         .galley(pos + dir * reach - size / 2.0, galley, color);
                 }
             }
 
-            // Navigation gizmo in the top-right corner, drawn over the view: clicking a sphere springs to that axis
-            // view (pressing the view that is already active switches to the opposite side). It takes only clicks,
-            // so a drag on it orbits like anywhere in the view. Keys 1, 2 and 3 click the positive X, Y and Z
-            // spheres, so pressing one again toggles between the + and - views.
             let clicked = gizmo::show(
                 ui,
                 rect,
@@ -812,7 +719,7 @@ impl eframe::App for App {
             );
             let key = axis_key.iter().position(|&k| k).map(|i| (i, true));
             if let Some((i, mut plus)) = clicked.or(key) {
-                let fit = fit_zoom(&self.model);
+                let fit = fit_log_dist(&self.model);
                 if self.camera.heading_to(axis_view(i, plus, fit), true) {
                     plus = !plus;
                 }
@@ -822,7 +729,6 @@ impl eframe::App for App {
         }
     }
 
-    // 3D view background: black in dark mode, white in light mode (visuals of the resolved theme).
     fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
         if visuals.dark_mode {
             [0.0, 0.0, 0.0, 1.0]
@@ -832,12 +738,10 @@ impl eframe::App for App {
     }
 }
 
-// Zoom (ln of the distance) that frames the model and the origin; every preset view uses it.
-fn fit_zoom(model: &Model) -> f32 {
-    (model.radius / (FOV / 2.0).tan() * 1.1).ln()
+fn fit_log_dist(model: &Model) -> f32 {
+    (model.radius / (VERTICAL_FOV / 2.0).tan() * 1.1).ln()
 }
 
-// Orbit for a drag or scroll of `d` points: the content follows the pointer.
 fn orbit(d: egui::Vec2) -> View {
     View {
         yaw: -d.x * ORBIT_PER_POINT,
@@ -846,9 +750,8 @@ fn orbit(d: egui::Vec2) -> View {
     }
 }
 
-// Camera sits on axis i (positive or negative side) looking at the target; Z is up except for Z views, where Y is up.
-// As turntable angles: the camera's back direction is (sin yaw sin pitch, -cos yaw sin pitch, cos pitch).
-fn axis_view(i: usize, plus: bool, zoom: f32) -> View {
+// Camera back direction: (sin yaw sin pitch, -cos yaw sin pitch, cos pitch).
+fn axis_view(i: usize, plus: bool, log_dist: f32) -> View {
     use std::f32::consts::{FRAC_PI_2, PI};
     let (yaw, pitch) = match (i, plus) {
         (0, true) => (FRAC_PI_2, FRAC_PI_2),
@@ -862,24 +765,12 @@ fn axis_view(i: usize, plus: bool, zoom: f32) -> View {
         yaw,
         pitch,
         pan: Vec2::ZERO,
-        zoom,
+        log_dist,
     }
 }
 
-// Opaque axis direction colors (gamma-encoded sRGB) in the order +X -X +Y -Y +Z -Z: OKLCH lightness 0.6,
-// chroma 0.1, with the face hues (opposite directions are 180° apart). Computed once at startup.
-fn axis_colors() -> [[f32; 3]; 6] {
-    [29.0, 209.0, 149.0, 329.0, 269.0, 89.0].map(|hue| {
-        let c: Srgb = Oklch::new(0.6, 0.1, hue).into_color();
-        [c.red, c.green, c.blue].map(|v| v.clamp(0.0, 1.0))
-    })
-}
-
-// Default view (plus): tilted 45° above the XY plane and turned so the camera sits in the +X+Y quadrant
-// (azimuth 45°): +X, +Y and +Z all point towards the viewer. The opposite view (!plus) looks from the mirrored
-// direction, 45° below the XY plane in the -X-Y quadrant, so all positive axes point away; world Z stays up on
-// screen. Perspective, centered on the model.
-fn home_view(plus: bool, zoom: f32) -> View {
+// plus: positive axes towards the camera.
+fn home_view(plus: bool, log_dist: f32) -> View {
     use std::f32::consts::FRAC_PI_4;
     let (yaw, pitch) = if plus {
         (3.0 * FRAC_PI_4, FRAC_PI_4)
@@ -890,108 +781,13 @@ fn home_view(plus: bool, zoom: f32) -> View {
         yaw,
         pitch,
         pan: Vec2::ZERO,
-        zoom,
+        log_dist,
     }
-}
-
-// A loaded model: flat-shaded vertex buffer (position and normal per vertex; 3 floats each), the axis line
-// instances (both ends and the color; 3 floats each), plus the framing derived from it.
-struct Mesh {
-    data: Vec<f32>,
-    axes: Vec<f32>,
-    model: Model,
-}
-
-// Properties of the loaded model, replaced on every reload.
-#[derive(Clone, Copy)]
-struct Model {
-    tri_count: i32,
-    bounds: [Vec3; 2], // model min/max (without the origin)
-    center: Vec3,      // center of the box spanning the model and the origin
-    radius: f32,       // half the diagonal of that box
-}
-
-// Parses a 3MF file's bytes; errors instead of panics, as the file may be read while it is still being written.
-fn parse(bytes: &[u8]) -> Result<Mesh, String> {
-    let mut xml = String::new();
-    zip::ZipArchive::new(std::io::Cursor::new(bytes))
-        .map_err(|e| e.to_string())?
-        .by_name("3D/3dmodel.model")
-        .map_err(|e| e.to_string())?
-        .read_to_string(&mut xml)
-        .map_err(|e| e.to_string())?;
-    let doc = roxmltree::Document::parse(&xml).map_err(|e| e.to_string())?;
-    let mut data: Vec<f32> = Vec::new();
-    let (mut lo, mut hi) = (Vec3::INFINITY, Vec3::NEG_INFINITY);
-    for mesh in doc.descendants().filter(|n| n.has_tag_name("mesh")) {
-        let verts = mesh
-            .descendants()
-            .filter(|n| n.has_tag_name("vertex"))
-            .map(|n| {
-                let mut v = [0.0; 3];
-                for (v, a) in v.iter_mut().zip(["x", "y", "z"]) {
-                    *v = n
-                        .attribute(a)
-                        .and_then(|s| s.parse().ok())
-                        .ok_or("bad vertex")?;
-                }
-                Ok(Vec3::from_array(v))
-            })
-            .collect::<Result<Vec<Vec3>, String>>()?;
-        for n in mesh.descendants().filter(|n| n.has_tag_name("triangle")) {
-            let mut tri = [Vec3::ZERO; 3];
-            for (p, a) in tri.iter_mut().zip(["v1", "v2", "v3"]) {
-                *p = n
-                    .attribute(a)
-                    .and_then(|s| s.parse::<usize>().ok())
-                    .and_then(|i| verts.get(i))
-                    .copied()
-                    .ok_or("bad triangle")?;
-            }
-            let [a, b, c] = tri;
-            let normal = (b - a).cross(c - a).normalize_or_zero();
-            for p in [a, b, c] {
-                (lo, hi) = (lo.min(p), hi.max(p));
-                data.extend(p.to_array().into_iter().chain(normal.to_array()));
-            }
-        }
-    }
-    let tri_count = (data.len() / 18) as i32;
-    // Camera framing covers the model and the origin.
-    let (center, radius) = (
-        (lo.min(Vec3::ZERO) + hi.max(Vec3::ZERO)) / 2.0,
-        (hi.max(Vec3::ZERO) - lo.min(Vec3::ZERO)).length() / 2.0,
-    );
-    // Axis lines through the origin, each as two half-lines from the origin in the order +X -X +Y -Y +Z -Z, colored
-    // like the direction they point in and fading to transparent at AXIS_LENGTH (see vs_axis).
-    let axis_colors = axis_colors();
-    let axes = (0..6)
-        .flat_map(|j| {
-            let sign = if j % 2 == 0 { 1.0 } else { -1.0 };
-            let end = Vec3::AXES[j / 2] * radius * AXIS_LENGTH * sign;
-            [Vec3::ZERO, end]
-                .into_iter()
-                .flat_map(|p| p.to_array())
-                .chain(axis_colors[j])
-        })
-        .collect();
-    Ok(Mesh {
-        data,
-        axes,
-        model: Model {
-            tri_count,
-            bounds: [lo, hi],
-            center,
-            radius,
-        },
-    })
 }
 
 impl App {
-    // Shared startup for both platforms: renderer, UI style and the Fixed state.
     fn new(cc: &eframe::CreationContext, mesh: Mesh, platform: Platform) -> Self {
         let model = mesh.model;
-        // Monospaced text everywhere in the UI.
         cc.egui_ctx
             .all_styles_mut(|s| s.override_text_style = Some(egui::TextStyle::Monospace));
         let rs = cc.wgpu_render_state.as_ref().unwrap();
@@ -1002,7 +798,7 @@ impl App {
         let fixed = Fixed {
             platform,
             icons: Icons::new(),
-            axis_colors: axis_colors().map(|c| {
+            axis_colors: AXIS_COLORS.map(|c| {
                 let [r, g, b] = c.map(|v| (v * 255.0).round() as u8);
                 egui::Color32::from_rgb(r, g, b)
             }),
@@ -1013,7 +809,7 @@ impl App {
         }
         App {
             model,
-            camera: Camera::new(home_view(true, fit_zoom(&model)), false),
+            camera: Camera::new(home_view(true, fit_log_dist(&model)), false),
             home_plus: true,
             config: Configuration {
                 msaa: msaa_supported,

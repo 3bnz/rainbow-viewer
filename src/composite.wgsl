@@ -1,9 +1,7 @@
-// Full-screen triangle passes over premultiplied color. Placeholders filled in by render.rs per sample count:
-// $COLOR (source texture type), $SI_ARG (fragment sample_index parameter or nothing), $SI (sample index or mip 0),
-// $SAMPLES (samples per texel of the source).
+// Placeholders filled in by render.rs per sample count: $COLOR, $SI_ARG, $SI, $SAMPLES.
 
 struct Params {
-    origin: vec2<i32>, // viewport's top-left corner in framebuffer pixels
+    origin: vec2<i32>,
     srgb_target: u32,  // the framebuffer encodes sRGB itself: output linear values
     _pad: u32,
 }
@@ -16,14 +14,11 @@ fn vs_full(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
     return vec4(vec2(f32(vi & 1u), f32(vi >> 1u)) * 4.0 - 1.0, 0.0, 1.0);
 }
 
-// Layer -> accumulator: a 1:1 copy at the target size, blended "under". With MSAA this runs per sample.
 @fragment
 fn fs_copy(@builtin(position) pos: vec4<f32> $SI_ARG) -> @location(0) vec4<f32> {
     return textureLoad(src, vec2<i32>(pos.xy), $SI);
 }
 
-// Accumulator -> egui's framebuffer: average the samples of the texel under the output pixel (MSAA resolve);
-// blended "over" the background.
 @fragment
 fn fs_resolve(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let texel = vec2<i32>(pos.xy) - params.origin;

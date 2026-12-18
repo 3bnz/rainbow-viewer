@@ -1,35 +1,23 @@
-// Blender-style navigation gizmo: six spheres for the signed world axes around a center, turning with the camera.
-// Unlike Blender every sphere is filled, each with its own axis direction color (the negative ones with the
-// opposite hue), and labeled with the axis icons. Clicking a sphere asks for that axis view. It senses only clicks
-// and sits in the view's layer, above the view's drag widget, so egui hands a drag that starts on it to the view
-// (see the gestures module). This module only draws and reports; the caller moves the camera.
+// Senses only clicks, so egui hands a drag starting on it to the view below.
 
 use eframe::egui;
 use glam::{Quat, Vec3};
 
-const RADIUS: f32 = 50.0; // half the side of the gizmo's square, which takes the clicks
-const MARGIN: f32 = 8.0; // from the top-right corner of the viewport
-const ARM: f32 = 37.0; // distance of a sphere's center from the gizmo's center, for an axis in the screen plane
-const SPHERE: f32 = 11.0; // sphere radius, for a sphere in the screen plane through the gizmo's center
-const ICON: f32 = 20.0; // size of the icon drawn on a sphere, likewise
-// Perspective of the sphere sizes: a virtual eye this many arm lengths from the gizmo's center. A sphere at depth z
-// (-1 far .. 1 near) is scaled by EYE / (EYE - z): 0.8 at the back, 1 in the middle, 1.33 at the front.
+const HALF_SIZE: f32 = 50.0;
+const MARGIN: f32 = 8.0;
+const SPHERE: f32 = 11.0;
+// Virtual eye distance in arm lengths, for the perspective of the sphere sizes.
 const EYE: f32 = 4.0;
-const BACK_DIM: f32 = 0.3; // spheres pointing away fade this much towards the background
-const HOVER_LIGHTEN: f32 = 0.3;
 
-// A signed axis as seen on screen.
 struct Sphere {
     axis: usize,
     plus: bool,
     pos: egui::Pos2,
-    depth: f32, // camera-space z: positive points towards the viewer
-    scale: f32, // perspective size factor from depth
+    depth: f32,
+    scale: f32,
 }
 
-// `rot` is the camera rotation (camera space to world); `colors` and `icons` are ordered +X -X +Y -Y +Z -Z and
-// [axis][plus as usize]. Call it after the view's drag widget in the same Ui, so the gizmo is drawn and hit on top.
-// Returns the clicked sphere, if any: (axis, positive side).
+// `colors` are ordered +X -X +Y -Y +Z -Z. Call after the view's drag widget, so the gizmo is hit on top.
 pub fn show(
     ui: &egui::Ui,
     viewport: egui::Rect,
@@ -38,11 +26,10 @@ pub fn show(
     icons: &[[egui::Image<'static>; 2]; 3],
 ) -> Option<(usize, bool)> {
     let center = egui::pos2(
-        viewport.right() - MARGIN - RADIUS,
-        viewport.top() + MARGIN + RADIUS,
+        viewport.right() - MARGIN - HALF_SIZE,
+        viewport.top() + MARGIN + HALF_SIZE,
     );
-    let rect = egui::Rect::from_center_size(center, egui::Vec2::splat(2.0 * RADIUS));
-    // Orthographic projection of the world axes into camera space (x right, y up, z towards the viewer).
+    let rect = egui::Rect::from_center_size(center, egui::Vec2::splat(2.0 * HALF_SIZE));
     let to_camera = rot.inverse();
     let mut spheres: Vec<Sphere> = (0..6)
         .map(|k| {
@@ -51,16 +38,15 @@ pub fn show(
             Sphere {
                 axis,
                 plus,
-                pos: center + egui::vec2(c.x, -c.y) * ARM,
+                pos: center + egui::vec2(c.x, -c.y) * 37.0,
                 depth: c.z,
                 scale: EYE / (EYE - c.z),
             }
         })
         .collect();
-    spheres.sort_by(|a, b| a.depth.total_cmp(&b.depth)); // far to near: draw order
+    spheres.sort_by(|a, b| a.depth.total_cmp(&b.depth));
 
     let response = ui.interact(rect, ui.id().with("gizmo"), egui::Sense::click());
-    // The front-most sphere under the pointer.
     let picked = response
         .hover_pos()
         .or(response.interact_pointer_pos())
@@ -80,11 +66,10 @@ pub fn show(
     };
     for s in &spheres {
         let base = colors[2 * s.axis + !s.plus as usize];
-        let mut color = base.lerp_to_gamma(background, (-s.depth).max(0.0) * BACK_DIM);
+        let mut color = base.lerp_to_gamma(background, (-s.depth).max(0.0) * 0.3);
         if picked == Some((s.axis, s.plus)) {
-            color = color.lerp_to_gamma(egui::Color32::WHITE, HOVER_LIGHTEN);
+            color = color.lerp_to_gamma(egui::Color32::WHITE, 0.3);
         }
-        // Unlike Blender, lines lead to the negative spheres too.
         painter.line_segment([center, s.pos], egui::Stroke::new(2.0, color));
         painter.circle_filled(s.pos, SPHERE * s.scale, color);
         icons[s.axis][s.plus as usize]
@@ -92,7 +77,7 @@ pub fn show(
             .tint(egui::Color32::WHITE)
             .paint_at(
                 ui,
-                egui::Rect::from_center_size(s.pos, egui::Vec2::splat(ICON * s.scale)),
+                egui::Rect::from_center_size(s.pos, egui::Vec2::splat(20.0 * s.scale)),
             );
     }
 

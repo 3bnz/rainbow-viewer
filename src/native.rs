@@ -1,6 +1,4 @@
-// Desktop: the model comes from a file given on the command line and reloads live when it changes.
-
-use crate::{App, Mesh, parse, render};
+use crate::{App, Mesh, render};
 use eframe::egui;
 use notify_debouncer_mini::{
     DebounceEventResult, DebouncedEventBatch, Debouncer, new_debouncer,
@@ -11,17 +9,12 @@ use std::sync::{Mutex, mpsc::Receiver};
 
 pub struct Platform {
     _watcher: Debouncer<RecommendedWatcher>, // kept alive: dropping it stops watching
-    // Models loaded by the watcher thread; read only through latest_reload(). Receiver is not Sync, which a static
-    // requires; only the UI thread locks it, so the Mutex is never contended.
+    // Mutex only because a static must be Sync.
     reload: Mutex<Receiver<Result<Mesh, String>>>,
 }
 
 impl Platform {
-    // Watches `file` in `dir`.
     fn new(cc: &eframe::CreationContext, dir: PathBuf, file: PathBuf) -> Self {
-        // Live reload: the debouncer coalesces bursts of events (a save is several writes) and calls back on its
-        // own thread, which parses the file there and hands the result to the UI thread. eframe only paints on
-        // demand, so it then requests a repaint: that wakes the event loop, and App::ui picks up the new mesh.
         let (tx, reload) = std::sync::mpsc::channel();
         let ctx = cc.egui_ctx.clone();
         let mut watcher = new_debouncer(
@@ -31,7 +24,7 @@ impl Platform {
                     Ok(DebouncedEventBatch::Events(events)) => {
                         events.iter().any(|e| e.path == file)
                     }
-                    Ok(_) => true, // Rescan (events were lost) or a future variant: reload to be safe
+                    Ok(_) => true, // Rescan: events were lost
                     Err(e) => {
                         eprintln!("watch error: {e}");
                         false
@@ -53,7 +46,6 @@ impl Platform {
         }
     }
 
-    // The newest model loaded by the watcher since the last call, if any.
     pub fn latest_reload(&self, _ctx: &egui::Context) -> Option<Result<Mesh, String>> {
         self.reload.lock().unwrap().try_iter().last()
     }
@@ -63,16 +55,14 @@ pub fn report(msg: &str) {
     eprintln!("{msg}");
 }
 
-// Errors instead of panics: the file may be read while it is still being written.
 fn load(path: &Path) -> Result<Mesh, String> {
-    parse(&std::fs::read(path).map_err(|e| e.to_string())?)
+    Mesh::try_from(&std::fs::read(path).map_err(|e| e.to_string())?[..])
 }
 
 pub fn main() {
     let path = PathBuf::from(std::env::args().nth(1).unwrap_or("model.3mf".into()));
     let mesh = load(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-    // Watch the directory rather than the file: saving often writes a temp file and renames it over the
-    // original, which would end a watch on the file itself.
+    // Watch the directory: saving often renames a temp file over the original, ending a watch on the file.
     let dir = std::fs::canonicalize(
         path.parent()
             .filter(|d| !d.as_os_str().is_empty())

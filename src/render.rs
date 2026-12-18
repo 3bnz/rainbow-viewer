@@ -1,18 +1,10 @@
-// wgpu renderer for the 3D view: depth-peeled transparency with optional MSAA, drawn through an egui paint callback.
-//
-// Per frame, `prepare` (which gets a command encoder) renders the peel layers offscreen and composites each one
-// *under* the accumulated layers; `paint` (inside egui's render pass) then resolves the accumulator onto the
-// window. All GPU state lives in `Renderer`, stored in egui-wgpu's callback resources.
+// Depth peeling: `prepare` composites each layer *under* the accumulated ones; `paint` resolves onto egui's target.
 
 use eframe::egui;
 use eframe::egui_wgpu::{self, wgpu, wgpu::util::DeviceExt};
 
-pub const AXIS_WIDTH: f32 = 4.0; // axis line width in screen pixels
-pub const MESH_WIDTH: f32 = 1.0; // wireframe edge width in screen pixels (half drawn by each of the two faces sharing an edge)
-
 const COLOR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
-// Depth as color, where depth textures can't be read: the 32 bits packed into RGBA8 (always renderable, exact).
 const DEPTH_COPY: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const MSAA_SAMPLES: u32 = 4; // the only multisample count WebGPU guarantees
 
@@ -26,8 +18,8 @@ pub struct Uniforms {
     pub shadow: f32,
     pub viewport: [f32; 2],
     pub alpha: f32,
-    pub mesh: f32,
-    pub axis: f32,
+    pub mesh_half_width: f32,
+    pub axis_half_width: f32,
     pub axis_fade: [f32; 3], // opacity of the X, Y and Z axis lines (0 = not drawn)
 }
 
@@ -40,23 +32,21 @@ struct Params {
     _pad: u32,
 }
 
-// Pipelines for one sample count (index 0: single-sampled, 1: MSAA).
 struct Pipelines {
     scene_layout: wgpu::BindGroupLayout,
     copy_layout: wgpu::BindGroupLayout,
     model: wgpu::RenderPipeline,
     axis: wgpu::RenderPipeline,
-    copy: wgpu::RenderPipeline,    // layer -> accumulator, "under"
-    resolve: wgpu::RenderPipeline, // accumulator -> egui framebuffer, "over"
+    copy: wgpu::RenderPipeline,
+    resolve: wgpu::RenderPipeline,
 }
 
-// Offscreen targets for one (width, height, msaa).
 struct Targets {
     key: (u32, u32, bool),
     layer: wgpu::TextureView,
     accum: wgpu::TextureView,
     depth: [wgpu::TextureView; 2], // ping-pong: layer i renders into depth[i % 2] and peels against the other
-    depth_copy: Option<[wgpu::TextureView; 2]>, // the same depths as color, read instead of `depth` (see Renderer::depth_copy)
+    depth_copy: Option<[wgpu::TextureView; 2]>,
     scene: [wgpu::BindGroup; 3], // first layer, then peeling against depth[1] / depth[0]
     copy: wgpu::BindGroup,
     resolve: wgpu::BindGroup,
@@ -65,8 +55,8 @@ struct Targets {
 pub struct Renderer {
     pipelines: [Pipelines; 2],
     uniforms: wgpu::Buffer,
-    peel_flags: [wgpu::Buffer; 2], // 0 and 1, the scene's `peel` uniform
-    copy_params: wgpu::Buffer,     // 1:1 copy
+    peel_flags: [wgpu::Buffer; 2],
+    copy_params: wgpu::Buffer,
     resolve_params: wgpu::Buffer,
     vertices: wgpu::Buffer,
     vertex_count: u32,
@@ -77,10 +67,9 @@ pub struct Renderer {
     // to an RGBA8 color target, which the next layer reads.
     depth_copy: bool,
     pub msaa_supported: bool,
-    drawn: bool, // whether the last prepare rendered anything (paint skips otherwise)
+    drawn: bool,
 }
 
-// Device request: egui's defaults plus depth-clip control (unclipped depth for the axes) when available.
 pub fn wgpu_options() -> egui_wgpu::WgpuConfiguration {
     let mut setup = egui_wgpu::WgpuSetupCreateNew::without_display_handle();
     let base = setup.device_descriptor.clone();
@@ -279,7 +268,6 @@ fn pipelines(
             cache: None,
         })
     };
-    // Model: position and normal per vertex. Axes: one instance per half-axis with both ends and the color.
     let model_attributes = [f32x3(0, 0), f32x3(12, 1)];
     let model = scene_pipeline(
         "model",
@@ -386,7 +374,6 @@ impl Renderer {
         };
         let flag = |v: u32| uniform("peel flag", bytemuck::cast_slice(&[v, 0, 0, 0]));
         let mut renderer = Renderer {
-            // MSAA pipelines are only built where per-sample shading works (not on the GL fallback).
             pipelines: [
                 pipelines(device, false, depth_copy, rs.target_format),
                 pipelines(device, msaa_supported, depth_copy, rs.target_format),
@@ -418,7 +405,6 @@ impl Renderer {
         renderer
     }
 
-    // Replace the model (position + normal per vertex, unindexed triangles) and the axis instances.
     pub fn upload(&mut self, device: &wgpu::Device, vertices: &[f32], axes: &[f32]) {
         let buffer = |label, data: &[f32]| {
             // Never empty: zero-sized buffers can't be bound.
@@ -529,10 +515,9 @@ impl Renderer {
     }
 }
 
-// One frame of the 3D view, handed to egui as a paint callback.
 pub struct Frame {
     pub rect: egui::Rect,
-    pub uniforms: Uniforms, // viewport, mesh and axis widths are filled in per target size
+    pub uniforms: Uniforms, // viewport and half widths are filled in per target size
     pub msaa: bool,
     pub peels: u32,
     pub show_axes: bool,
@@ -562,12 +547,8 @@ impl egui_wgpu::CallbackTrait for Frame {
         let (w, h) = (vp.width_px as u32, vp.height_px as u32);
         let uniforms = Uniforms {
             viewport: [w as f32, h as f32],
-            mesh: if self.show_mesh {
-                MESH_WIDTH / 2.0
-            } else {
-                0.0
-            },
-            axis: AXIS_WIDTH / 2.0,
+            mesh_half_width: if self.show_mesh { 0.5 } else { 0.0 },
+            axis_half_width: 2.0,
             ..self.uniforms
         };
         queue.write_buffer(&r.uniforms, 0, bytemuck::bytes_of(&uniforms));
@@ -593,22 +574,19 @@ impl egui_wgpu::CallbackTrait for Frame {
         };
         let clear = wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT);
         // Depth 1.0 (0x3F800000) packed as in scene.wgsl's pack_depth: bytes 00 00 80 3F.
-        const FAR_PACKED: wgpu::LoadOp<wgpu::Color> = wgpu::LoadOp::Clear(wgpu::Color {
+        let far_packed = wgpu::LoadOp::Clear(wgpu::Color {
             r: 0.0,
             g: 0.0,
             b: 128.0 / 255.0,
             a: 63.0 / 255.0,
         });
-        // The accumulator starts empty; the first copy pass clears it.
-        // Front-to-back depth peeling: layer i renders the nearest surface strictly behind layer i-1 (whose depth
-        // is in depth[(i+1) % 2]), then composites it *under* the accumulated layers.
         for i in 0..self.peels as usize {
             {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("peel"),
                     color_attachments: &[
                         Some(color(&t.layer, clear)),
-                        t.depth_copy.as_ref().map(|d| color(&d[i % 2], FAR_PACKED)),
+                        t.depth_copy.as_ref().map(|d| color(&d[i % 2], far_packed)),
                     ][..1 + t.depth_copy.is_some() as usize],
                     depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                         view: &t.depth[i % 2],
@@ -652,8 +630,6 @@ impl egui_wgpu::CallbackTrait for Frame {
         Vec::new()
     }
 
-    // Resolve (average the samples of premultiplied color) and composite with premultiplied
-    // "over" onto egui's framebuffer (the clear color: black in dark mode, white in light mode).
     fn paint(
         &self,
         _info: egui::PaintCallbackInfo,
