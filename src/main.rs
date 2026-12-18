@@ -1,4 +1,3 @@
-#[cfg(not(target_arch = "wasm32"))]
 mod gestures;
 mod gizmo;
 #[cfg(not(target_arch = "wasm32"))]
@@ -9,6 +8,7 @@ mod settings;
 mod web;
 
 use eframe::{egui, egui_wgpu};
+use gestures::{Gesture, Gestures};
 use glam::{
     Quat, Vec2, Vec3,
     camera::rh::{proj::directx, view::look_at_mat4},
@@ -36,13 +36,6 @@ const AXIS_SHOW_DEG: f32 = 10.0;
 // of the box spanning the model and the origin, so the model's extent along any axis is at most 2).
 const AXIS_LENGTH: f32 = 3.0;
 const ORBIT_PER_POINT: f32 = 0.008; // radians of orbit per point of drag or trackpad scroll
-// Browsers report larger trackpad scroll deltas than winit gets from the compositor for the same finger travel (they
-// apply their own scroll scaling and acceleration on top), so trackpad orbit is scaled down there to feel the same.
-const TRACKPAD_ORBIT_SCALE: f32 = if cfg!(target_arch = "wasm32") {
-    0.5
-} else {
-    1.0
-};
 // Camera motion physics (see Motion). Everything integrates in closed form over the real elapsed time, not frame
 // counts, so coasting distance and settle time are the same at any (or an uneven) frame rate.
 const MOMENTUM_DECAY: f32 = 4.0; // 1/s: coasting angular velocity scales by exp(-MOMENTUM_DECAY * seconds)
@@ -176,10 +169,8 @@ enum Motion {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Input {
-    Drag,
-    Scroll,
+    Pointer, // a gesture: drag, trackpad scroll or touch (see gestures)
     Keys,
-    Pan,
 }
 
 // Exact step over dt of a damped spring x'' = -k^2 x - 2 zeta k x' (k = SPRING_K) towards 0, from position x and
@@ -390,15 +381,14 @@ struct App {
     fps_counter: Fps,
     fps: Option<f32>, // last average frame rate published by fps_counter; None until the first second has passed
     arrow_start: [Option<f64>; 4], // when each arrow key (left, right, up, down) went down; None = not held
-    trackpad_scroll: bool, // the latest scroll came from a trackpad (pixel deltas): orbit instead of zoom
-    touch_gesture: bool, // a two-finger touchscreen gesture began and not every finger has lifted since
+    gestures: Gestures, // pointer, trackpad and touch input, turned into one gesture per frame
 }
 
 // App state that is set up once at startup and never changes afterwards. It lives in a static OnceLock, which is set
 // exactly once and then only hands out shared references, so it can be neither modified nor replaced. Being static,
 // it is never dropped, so the file watcher stays alive for the whole process.
 struct Fixed {
-    platform: Platform, // model reloads and trackpad gestures, see native.rs / web.rs
+    platform: Platform, // model reloads, see native.rs / web.rs
     icons: Icons,
     axis_colors: [egui::Color32; 6], // +X -X +Y -Y +Z -Z, see axis_colors()
     msaa_supported: bool, // per-sample shading is available (not on the GL fallback), so MSAA can be offered
@@ -663,32 +653,6 @@ impl eframe::App for App {
                         });
                 });
             });
-        // Navigation gizmo in the top-right corner: clicking a sphere springs to that axis view (pressing the
-        // view that is already active switches to the opposite side); dragging it orbits like dragging the view.
-        // Keys 1, 2 and 3 click the positive X, Y and Z spheres, so pressing one again toggles between the + and -
-        // views.
-        let gizmo = gizmo::show(
-            ui.ctx(),
-            ui.max_rect(),
-            self.camera.current.rot(),
-            &fixed().axis_colors,
-            &fixed().icons.axes,
-        );
-        let key = axis_key.iter().position(|&k| k).map(|i| (i, true));
-        if let Some((i, mut plus)) = gizmo.clicked.or(key) {
-            let fit = fit_zoom(&self.model);
-            if self.camera.heading_to(axis_view(i, plus, fit), true) {
-                plus = !plus;
-            }
-            self.camera.animate_to(axis_view(i, plus, fit), true, now);
-        }
-        if gizmo.response.hovered() && ui.input(|i| i.pointer.any_pressed()) {
-            self.camera.catch();
-        }
-        if gizmo.drag != egui::Vec2::ZERO {
-            self.camera.move_by(Input::Drag, orbit(gizmo.drag), now);
-        }
-        let gizmo_dragging = gizmo.response.dragged_by(egui::PointerButton::Primary);
         {
             let rect = ui.max_rect();
             let response = ui.allocate_rect(rect, egui::Sense::drag());
@@ -697,92 +661,27 @@ impl eframe::App for App {
             // Half of the visible height at the target; FOV applies to the narrower window side.
             let half_height = |view: &View| view.dist() * (FOV / 2.0).tan() / aspect.min(1.0);
             let h = half_height(&self.camera.current);
-            let delta = response.drag_delta();
-            // Like Blender: a trackpad's two-finger scroll orbits, a mouse wheel zooms, pinch zooms. winit reports
-            // wheel notches as line deltas and trackpads as pixel (point) deltas. egui smooths both into
-            // smooth_scroll_delta (and turns Ctrl+scroll into zoom_delta), so remember which kind the latest
-            // event was and route the smoothed delta, which keeps egui's wheel smoothing and kinetic scrolling.
-            let (scroll, mut pinch, lifted) = ui.input(|i| {
-                let mut lifted = false; // a trackpad scroll ended (fingers lifted) this frame
-                for e in &i.events {
-                    if let egui::Event::MouseWheel { unit, phase, .. } = e {
-                        self.trackpad_scroll = *unit == egui::MouseWheelUnit::Point;
-                        lifted = self.trackpad_scroll && *phase == egui::TouchPhase::End;
+            // Drags and scrolls move the content the way the pointer or fingers go (with natural scrolling, the
+            // compositor's setting decides the direction, as in Blender). A release coasts if still moving.
+            match self.gestures.update(&response) {
+                Gesture::None => {}
+                Gesture::Catch => self.camera.catch(),
+                Gesture::Orbit { delta } => self.camera.move_by(Input::Pointer, orbit(delta), now),
+                Gesture::PanZoom { pan, zoom } => {
+                    // Panning moves the target with the pointer: the model follows it on screen.
+                    if pan != egui::Vec2::ZERO {
+                        let pan = View {
+                            pan: Vec2::new(-pan.x, pan.y) * 2.0 * h / rect.height(),
+                            ..View::default()
+                        };
+                        self.camera.move_by(Input::Pointer, pan, now);
                     }
-                }
-                (i.smooth_scroll_delta, i.zoom_delta(), lifted)
-            });
-            pinch *= fixed().platform.take_zoom();
-            // Touchscreen: one finger orbits, two fingers pinch-zoom (in zoom_delta above) and pan. The browser
-            // also reports the first finger as a primary-button drag, so while two fingers are down that drag is
-            // ignored, and it stays ignored until every finger lifts, so the finger left behind does not orbit.
-            let (multi_touch, touching) = ui.input(|i| (i.multi_touch(), i.any_touches()));
-            if multi_touch.is_some() {
-                if !self.touch_gesture {
-                    self.camera.catch(); // the second finger stops an orbit in progress instead of flinging it
-                }
-                self.touch_gesture = true;
-            } else if !touching {
-                self.touch_gesture = false;
-            }
-            let hovered = response.hovered();
-            let (orbit_scroll, zoom_scroll) = match hovered {
-                false => (egui::Vec2::ZERO, 0.0),
-                true if self.trackpad_scroll => (scroll, 0.0),
-                true => (egui::Vec2::ZERO, scroll.y),
-            };
-            let zooming = hovered && (zoom_scroll != 0.0 || pinch != 1.0);
-            // Pressing in the view catches it (coasting or a spring to a view); a drag then takes over from there.
-            if hovered && ui.input(|i| i.pointer.any_pressed()) {
-                self.camera.catch();
-            }
-            // Fingers touching down on the touchpad catch the inertia, as they stop kinetic scrolling elsewhere.
-            // Springs to a view keep going: only coasting is caught.
-            if fixed().platform.take_touched() && self.camera.motion == Motion::Free {
-                self.camera.catch();
-            }
-            // A scroll delta is how far the content should move, the same sense as a drag, so the model follows
-            // the fingers (with natural scrolling; the compositor's setting decides the direction, as in Blender).
-            if orbit_scroll != egui::Vec2::ZERO {
-                let d = orbit(orbit_scroll * TRACKPAD_ORBIT_SCALE);
-                self.camera.move_by(Input::Scroll, d, now);
-            }
-            if lifted {
-                self.camera.release(Input::Scroll, now);
-            }
-            if response.dragged_by(egui::PointerButton::Primary) && !self.touch_gesture {
-                if delta != egui::Vec2::ZERO {
-                    self.camera.move_by(Input::Drag, orbit(delta), now);
-                }
-            } else if !gizmo_dragging {
-                self.camera.release(Input::Drag, now); // a fling: let go while moving and it coasts
-            }
-            // Panning moves the target with the pointer: the model follows it on screen.
-            let pan_delta = match multi_touch {
-                Some(touch) => Some(touch.translation_delta),
-                None if response.dragged_by(egui::PointerButton::Secondary)
-                    || response.dragged_by(egui::PointerButton::Middle) =>
-                {
-                    Some(delta)
-                }
-                None => None,
-            };
-            if let Some(delta) = pan_delta {
-                if delta != egui::Vec2::ZERO {
-                    let pan = View {
-                        pan: Vec2::new(-delta.x, delta.y) * 2.0 * h / rect.height(),
+                    self.camera.nudge(View {
+                        zoom: -zoom.ln(),
                         ..View::default()
-                    };
-                    self.camera.move_by(Input::Pan, pan, now);
+                    });
                 }
-            } else {
-                self.camera.release(Input::Pan, now);
-            }
-            if zooming {
-                self.camera.nudge(View {
-                    zoom: -zoom_scroll * 0.003 - pinch.ln(),
-                    ..View::default()
-                });
+                Gesture::Release => self.camera.release(Input::Pointer, now),
             }
 
             if self.camera.advance(now, self.model.radius) {
@@ -898,6 +797,27 @@ impl eframe::App for App {
                     ui.painter()
                         .galley(pos + dir * reach - size / 2.0, galley, color);
                 }
+            }
+
+            // Navigation gizmo in the top-right corner, drawn over the view: clicking a sphere springs to that axis
+            // view (pressing the view that is already active switches to the opposite side). It takes only clicks,
+            // so a drag on it orbits like anywhere in the view. Keys 1, 2 and 3 click the positive X, Y and Z
+            // spheres, so pressing one again toggles between the + and - views.
+            let clicked = gizmo::show(
+                ui,
+                rect,
+                self.camera.current.rot(),
+                &fixed().axis_colors,
+                &fixed().icons.axes,
+            );
+            let key = axis_key.iter().position(|&k| k).map(|i| (i, true));
+            if let Some((i, mut plus)) = clicked.or(key) {
+                let fit = fit_zoom(&self.model);
+                if self.camera.heading_to(axis_view(i, plus, fit), true) {
+                    plus = !plus;
+                }
+                self.camera.animate_to(axis_view(i, plus, fit), true, now);
+                ui.ctx().request_repaint();
             }
         }
     }
@@ -1102,8 +1022,7 @@ impl App {
             fps_counter: Fps::default(),
             fps: None,
             arrow_start: [None; 4],
-            trackpad_scroll: false,
-            touch_gesture: false,
+            gestures: Gestures::new(cc),
         }
     }
 }

@@ -1,13 +1,11 @@
-// Desktop: the model comes from a file given on the command line and reloads live when it changes; Wayland
-// trackpad gestures come from our own protocol listener (see gestures.rs).
+// Desktop: the model comes from a file given on the command line and reloads live when it changes.
 
-use crate::{App, Mesh, gestures, parse, render};
+use crate::{App, Mesh, parse, render};
 use eframe::egui;
 use notify_debouncer_mini::{
     DebounceEventResult, DebouncedEventBatch, Debouncer, new_debouncer,
     notify::{RecommendedWatcher, RecursiveMode},
 };
-use raw_window_handle::HasDisplayHandle;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, mpsc::Receiver};
 
@@ -16,11 +14,10 @@ pub struct Platform {
     // Models loaded by the watcher thread; read only through latest_reload(). Receiver is not Sync, which a static
     // requires; only the UI thread locks it, so the Mutex is never contended.
     reload: Mutex<Receiver<Result<Mesh, String>>>,
-    gestures: Option<gestures::Gestures>, // Wayland trackpad pinch and hold (winit reports neither there)
 }
 
 impl Platform {
-    // Watches `file` in `dir` and starts the gesture listener.
+    // Watches `file` in `dir`.
     fn new(cc: &eframe::CreationContext, dir: PathBuf, file: PathBuf) -> Self {
         // Live reload: the debouncer coalesces bursts of events (a save is several writes) and calls back on its
         // own thread, which parses the file there and hands the result to the UI thread. eframe only paints on
@@ -50,30 +47,15 @@ impl Platform {
             .watcher()
             .watch(&dir, RecursiveMode::NonRecursive)
             .unwrap();
-        let gestures = cc
-            .display_handle()
-            .ok()
-            .and_then(|h| gestures::start(h.as_raw(), cc.egui_ctx.clone()));
         Platform {
             _watcher: watcher,
             reload: Mutex::new(reload),
-            gestures,
         }
     }
 
     // The newest model loaded by the watcher since the last call, if any.
     pub fn latest_reload(&self, _ctx: &egui::Context) -> Option<Result<Mesh, String>> {
         self.reload.lock().unwrap().try_iter().last()
-    }
-
-    // Trackpad pinch zoom factor since the last call; 1.0 = no pinch.
-    pub fn take_zoom(&self) -> f32 {
-        self.gestures.as_ref().map_or(1.0, |g| g.take_zoom())
-    }
-
-    // Whether fingers touched down on the trackpad since the last call.
-    pub fn take_touched(&self) -> bool {
-        self.gestures.as_ref().is_some_and(|g| g.take_touched())
     }
 }
 

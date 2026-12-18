@@ -1,3 +1,5 @@
+// Wayland trackpad pinch and hold, which winit 0.30 does not report. A listener on its own event queue over winit's
+// connection; the parent module reads it once per frame.
 /// NOTE: All of this crap is only needed for wayland multitouch gesture support and should be dropped, once `egui` updates to `winit 0.31` (in beta as of writing). Also remember to remove the deps - `wayland-*`
 use std::sync::{Arc, Mutex};
 
@@ -21,9 +23,9 @@ struct Shared {
 }
 
 #[derive(Clone)]
-pub struct Gestures(Arc<Mutex<Shared>>);
+pub struct Listener(Arc<Mutex<Shared>>);
 
-impl Gestures {
+impl Listener {
     // Pinch zoom factor since the last call; 1.0 = no pinch.
     pub fn take_zoom(&self) -> f32 {
         std::mem::replace(&mut self.0.lock().unwrap().zoom, 1.0)
@@ -37,13 +39,13 @@ impl Gestures {
 
 struct State {
     gestures: ZwpPointerGesturesV1,
-    shared: Gestures,
+    shared: Listener,
     last_scale: f64, // the protocol's scale is relative to the start of the gesture
     ctx: egui::Context,
 }
 
 // Starts listening on a Wayland display; None elsewhere (X11) or if the compositor lacks the protocol.
-pub fn start(display: RawDisplayHandle, ctx: egui::Context) -> Option<Gestures> {
+pub fn start(display: RawDisplayHandle, ctx: egui::Context) -> Option<Listener> {
     let RawDisplayHandle::Wayland(handle) = display else {
         return None;
     };
@@ -67,7 +69,7 @@ pub fn start(display: RawDisplayHandle, ctx: egui::Context) -> Option<Gestures> 
             (),
         );
     }
-    let shared = Gestures(Arc::new(Mutex::new(Shared {
+    let shared = Listener(Arc::new(Mutex::new(Shared {
         zoom: 1.0,
         touched: false,
     })));

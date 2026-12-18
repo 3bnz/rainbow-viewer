@@ -1,5 +1,5 @@
 // Browser: there is no file to watch. The page starts with the bundled example model, and a .3mf file dropped
-// onto the page replaces it. Trackpad pinch arrives as ctrl+wheel, which egui already turns into zoom.
+// onto the page replaces it.
 
 use crate::{App, Mesh, parse, render};
 use eframe::egui;
@@ -23,14 +23,6 @@ impl Platform {
             });
         }
         self.0.lock().unwrap().take()
-    }
-
-    pub fn take_zoom(&self) -> f32 {
-        1.0
-    }
-
-    pub fn take_touched(&self) -> bool {
-        false
     }
 }
 
