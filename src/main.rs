@@ -391,6 +391,7 @@ struct App {
     fps: Option<f32>, // last average frame rate published by fps_counter; None until the first second has passed
     arrow_start: [Option<f64>; 4], // when each arrow key (left, right, up, down) went down; None = not held
     trackpad_scroll: bool, // the latest scroll came from a trackpad (pixel deltas): orbit instead of zoom
+    touch_gesture: bool, // a two-finger touchscreen gesture began and not every finger has lifted since
 }
 
 // App state that is set up once at startup and never changes afterwards. It lives in a static OnceLock, which is set
@@ -712,6 +713,18 @@ impl eframe::App for App {
                 (i.smooth_scroll_delta, i.zoom_delta(), lifted)
             });
             pinch *= fixed().platform.take_zoom();
+            // Touchscreen: one finger orbits, two fingers pinch-zoom (in zoom_delta above) and pan. The browser
+            // also reports the first finger as a primary-button drag, so while two fingers are down that drag is
+            // ignored, and it stays ignored until every finger lifts, so the finger left behind does not orbit.
+            let (multi_touch, touching) = ui.input(|i| (i.multi_touch(), i.any_touches()));
+            if multi_touch.is_some() {
+                if !self.touch_gesture {
+                    self.camera.catch(); // the second finger stops an orbit in progress instead of flinging it
+                }
+                self.touch_gesture = true;
+            } else if !touching {
+                self.touch_gesture = false;
+            }
             let hovered = response.hovered();
             let (orbit_scroll, zoom_scroll) = match hovered {
                 false => (egui::Vec2::ZERO, 0.0),
@@ -737,7 +750,7 @@ impl eframe::App for App {
             if lifted {
                 self.camera.release(Input::Scroll, now);
             }
-            if response.dragged_by(egui::PointerButton::Primary) {
+            if response.dragged_by(egui::PointerButton::Primary) && !self.touch_gesture {
                 if delta != egui::Vec2::ZERO {
                     self.camera.move_by(Input::Drag, orbit(delta), now);
                 }
@@ -745,9 +758,16 @@ impl eframe::App for App {
                 self.camera.release(Input::Drag, now); // a fling: let go while moving and it coasts
             }
             // Panning moves the target with the pointer: the model follows it on screen.
-            if response.dragged_by(egui::PointerButton::Secondary)
-                || response.dragged_by(egui::PointerButton::Middle)
-            {
+            let pan_delta = match multi_touch {
+                Some(touch) => Some(touch.translation_delta),
+                None if response.dragged_by(egui::PointerButton::Secondary)
+                    || response.dragged_by(egui::PointerButton::Middle) =>
+                {
+                    Some(delta)
+                }
+                None => None,
+            };
+            if let Some(delta) = pan_delta {
                 if delta != egui::Vec2::ZERO {
                     let pan = View {
                         pan: Vec2::new(-delta.x, delta.y) * 2.0 * h / rect.height(),
@@ -1083,6 +1103,7 @@ impl App {
             fps: None,
             arrow_start: [None; 4],
             trackpad_scroll: false,
+            touch_gesture: false,
         }
     }
 }
