@@ -1,3 +1,4 @@
+mod camera;
 mod gestures;
 mod gizmo;
 mod mesh;
@@ -8,10 +9,14 @@ mod settings;
 #[cfg(target_arch = "wasm32")]
 mod web;
 
-use eframe::{egui, egui_wgpu};
+use camera::{Camera, Input, Projection, View};
+use eframe::{
+    egui::{self, Color32, Image},
+    egui_wgpu,
+};
 use gestures::{Gesture, Gestures};
 use glam::{
-    Quat, Vec2, Vec3,
+    Vec2, Vec3,
     camera::rh::{proj::directx, view::look_at_mat4},
 };
 use mesh::{AXIS_COLORS, Mesh, Model};
@@ -30,158 +35,24 @@ const ARROW_HOLD_SECS: f64 = 0.25;
 const ARROW_ORBIT_SPEED: f32 = std::f32::consts::FRAC_PI_2;
 const AXIS_HIDE_DEG: f32 = 5.0;
 const ORBIT_PER_POINT: f32 = 0.008;
-const MOMENTUM_DECAY: f32 = 4.0;
-const MOMENTUM_STALE: f64 = 0.08;
-const SPRING_K: f32 = 15.0;
-// Below 1 overshoots once: 0.75 gives about 3%, settling in about 0.5 s.
-const VIEW_DAMPING: f32 = 0.75;
-const HIGHLIGHT_GRAY: egui::Color32 = egui::Color32::from_gray(128);
+const HIGHLIGHT_GRAY: Color32 = Color32::from_gray(128);
 
-// Turntable: yaw around world Z, then pitch (0 = looking straight down, pi = straight up), no roll. Also
-// serves as a velocity and as a difference between views.
-#[derive(Clone, Copy, PartialEq, Default)]
-struct View {
-    yaw: f32,
-    pitch: f32,
-    pan: Vec2,
-    log_dist: f32,
-}
-
-impl std::ops::Add for View {
-    type Output = View;
-    fn add(self, o: View) -> View {
-        View {
-            yaw: self.yaw + o.yaw,
-            pitch: self.pitch + o.pitch,
-            pan: self.pan + o.pan,
-            log_dist: self.log_dist + o.log_dist,
-        }
-    }
-}
-
-impl std::ops::Sub for View {
-    type Output = View;
-    fn sub(self, o: View) -> View {
-        self + o * -1.0
-    }
-}
-
-impl std::ops::Mul<f32> for View {
-    type Output = View;
-    fn mul(self, s: f32) -> View {
-        View {
-            yaw: self.yaw * s,
-            pitch: self.pitch * s,
-            pan: self.pan * s,
-            log_dist: self.log_dist * s,
-        }
-    }
-}
-
-impl View {
-    fn rot(&self) -> Quat {
-        Quat::from_rotation_z(self.yaw) * Quat::from_rotation_x(self.pitch)
-    }
-
-    fn dist(&self) -> f32 {
-        self.log_dist.exp()
-    }
-
-    fn target(&self, center: Vec3) -> Vec3 {
-        center + self.rot() * self.pan.extend(0.0)
-    }
-
-    fn wrapped(self) -> View {
-        View {
-            yaw: wrap_angle(self.yaw),
-            pitch: wrap_angle(self.pitch),
-            ..self
-        }
-    }
-
-    fn delta(self, to: View) -> View {
-        (self - to).wrapped()
-    }
-
-    fn size(&self, model_radius: f32) -> f32 {
-        let p = self.pan / model_radius.max(1e-6);
-        (self.yaw.powi(2) + self.pitch.powi(2) + p.length_squared() + self.log_dist.powi(2)).sqrt()
-    }
-
-    fn interpolate(self, vel: View, to: View, dt: f32) -> (View, View) {
-        let (x, v) = spring_step(self.delta(to), vel, VIEW_DAMPING, dt);
-        ((to + x).wrapped(), v)
-    }
-
-    fn coast(self, vel: View, dt: f32) -> (View, View) {
-        let decay = (-MOMENTUM_DECAY * dt).exp();
-        (
-            (self + vel * ((1.0 - decay) / MOMENTUM_DECAY)).wrapped(),
-            vel * decay,
-        )
-    }
-}
-
-fn wrap_angle(a: f32) -> f32 {
-    use std::f32::consts::{PI, TAU};
-    // Untouched when in range: the arithmetic below rounds, and views compare exactly.
-    if a > -PI && a <= PI {
-        return a;
-    }
-    let w = (a + PI).rem_euclid(TAU) - PI;
-    if w <= -PI { w + TAU } else { w }
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum Motion {
-    Free,
-    Held(Input),
-    Spring(View),
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum Input {
-    Pointer,
-    Keys,
-}
-
-// Closed-form step of the damped spring x'' = -k^2 x - 2 zeta k x' towards 0, so the motion is the same at any
-// frame rate.
-fn spring_step<T>(x: T, v: T, zeta: f32, dt: f32) -> (T, T)
-where
-    T: Copy
-        + std::ops::Add<Output = T>
-        + std::ops::Sub<Output = T>
-        + std::ops::Mul<f32, Output = T>,
-{
-    let k = SPRING_K;
-    let e = (-zeta * k * dt).exp();
-    if zeta >= 1.0 {
-        let c = v + x * k;
-        return ((x + c * dt) * e, (v - c * (k * dt)) * e);
-    }
-    let wd = k * (1.0 - zeta * zeta).sqrt();
-    let (sin, cos) = (wd * dt).sin_cos();
-    let x1 = (x * cos + (v + x * (zeta * k)) * (sin / wd)) * e;
-    let v1 = (v * cos - (x * (k * k) + v * (zeta * k)) * (sin / wd)) * e;
-    (x1, v1)
-}
-
+// Frames per second, averaged over about a second.
 #[derive(Default)]
 struct Fps {
     elapsed: f32,
     frames: u32,
+    latest: Option<f32>,
 }
 
 impl Fps {
-    fn update(&mut self, dt: f32) -> Option<f32> {
+    fn update(&mut self, dt: f32) {
         self.elapsed += dt;
         self.frames += 1;
-        (self.elapsed >= 1.0).then(|| {
-            let fps = self.frames as f32 / self.elapsed;
-            *self = Self::default();
-            fps
-        })
+        if self.elapsed >= 1.0 {
+            self.latest = Some(self.frames as f32 / self.elapsed);
+            (self.elapsed, self.frames) = (0.0, 0);
+        }
     }
 }
 
@@ -189,143 +60,12 @@ fn smoothstep(t: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-struct Camera {
-    current: View,
-    velocity: View,
-    motion: Motion,
-    ortho: bool,
-    ortho_mix: f32,
-    ortho_vel: f32,
-    last_frame: f64,
-    was_animating: bool,
-    input_rate: View,
-    last_input: f64,
-}
-
-impl Camera {
-    fn new(view: View, ortho: bool) -> Self {
-        Camera {
-            current: view,
-            velocity: View::default(),
-            motion: Motion::Free,
-            ortho,
-            ortho_mix: ortho as i32 as f32,
-            ortho_vel: 0.0,
-            last_frame: 0.0,
-            was_animating: false,
-            input_rate: View::default(),
-            last_input: f64::NEG_INFINITY,
-        }
-    }
-
-    fn goal(&self) -> View {
-        match self.motion {
-            Motion::Spring(to) => to,
-            _ => self.current,
-        }
-    }
-
-    fn heading_to(&self, view: View, ortho: bool) -> bool {
-        self.goal() == view && self.ortho == ortho
-    }
-
-    fn animate_to(&mut self, to: View, ortho: bool, now: f64) {
-        if matches!(self.motion, Motion::Held(_)) && now - self.last_input > MOMENTUM_STALE {
-            self.velocity = View::default();
-        }
-        self.motion = Motion::Spring(to);
-        self.ortho = ortho;
-    }
-
-    fn move_by(&mut self, input: Input, d: View, now: f64) {
-        self.current = (self.current + d).wrapped();
-        let dt = (now - self.last_input) as f32;
-        if dt > MOMENTUM_STALE as f32 {
-            self.input_rate = View::default();
-        } else if dt > 0.0 {
-            let a = 1.0 - (-dt / 0.05).exp();
-            self.input_rate = self.input_rate + (d * (1.0 / dt) - self.input_rate) * a;
-        }
-        self.last_input = now;
-        self.velocity = self.input_rate;
-        self.motion = Motion::Held(input);
-    }
-
-    fn nudge(&mut self, d: View) {
-        self.current = (self.current + d).wrapped();
-        if let Motion::Spring(to) = &mut self.motion {
-            *to = (*to + d).wrapped();
-        }
-    }
-
-    // Like grabbing a spinning globe: spring to rest a little ahead instead of stopping dead.
-    fn catch(&mut self) {
-        if matches!(self.motion, Motion::Spring(_)) || self.velocity != View::default() {
-            self.motion =
-                Motion::Spring((self.current + self.velocity * (1.0 / SPRING_K)).wrapped());
-        }
-    }
-
-    fn release(&mut self, input: Input, now: f64) {
-        if self.motion == Motion::Held(input) {
-            self.motion = Motion::Free;
-            if now - self.last_input > MOMENTUM_STALE {
-                self.velocity = View::default();
-            }
-        }
-    }
-
-    fn advance(&mut self, now: f64, model_radius: f32) -> bool {
-        // Frames are on demand, so the previous one may be seconds old: starting from rest the first step is zero.
-        let dt = if self.was_animating {
-            (now - self.last_frame) as f32
-        } else {
-            0.0
-        };
-        self.last_frame = now;
-        let rest = View::default();
-        match self.motion {
-            Motion::Spring(to) => {
-                let (view, vel) = self.current.interpolate(self.velocity, to, dt);
-                if view.delta(to).size(model_radius) < 1e-4 && vel.size(model_radius) < 1e-3 {
-                    // Land exactly, so view buttons compare equal.
-                    (self.current, self.velocity, self.motion) = (to, rest, Motion::Free);
-                } else {
-                    (self.current, self.velocity) = (view, vel);
-                }
-            }
-            Motion::Free => {
-                let (view, vel) = self.current.coast(self.velocity, dt);
-                self.current = view;
-                self.velocity = if vel.size(model_radius) < 0.15 {
-                    rest
-                } else {
-                    vel
-                };
-            }
-            Motion::Held(_) => {}
-        }
-        let goal = self.ortho as i32 as f32;
-        let (x, w) = spring_step(self.ortho_mix - goal, self.ortho_vel, VIEW_DAMPING, dt);
-        (self.ortho_mix, self.ortho_vel) = if x.abs() < 1e-4 && w.abs() < 1e-3 {
-            (goal, 0.0)
-        } else {
-            (goal + x, w)
-        };
-        self.was_animating = matches!(self.motion, Motion::Spring(_) | Motion::Held(Input::Keys))
-            || (self.motion == Motion::Free && self.velocity != rest)
-            || self.ortho_mix != goal;
-        self.was_animating
-    }
-}
-
 struct App {
     model: Model,
     camera: Camera,
     home_plus: bool, // side the Reset button last set: true = positive axes towards the camera
     config: Configuration,
-    fps_counter: Fps,
-    fps: Option<f32>,
+    fps: Fps,
     arrow_start: [Option<f64>; 4], // left, right, up, down
     gestures: Gestures,
 }
@@ -334,7 +74,7 @@ struct App {
 struct Fixed {
     platform: Platform,
     icons: Icons,
-    axis_colors: [egui::Color32; 6], // +X -X +Y -Y +Z -Z
+    axis_colors: [Color32; 6], // +X -X +Y -Y +Z -Z
     msaa_supported: bool,
 }
 
@@ -345,25 +85,22 @@ fn fixed() -> &'static Fixed {
 }
 
 struct Icons {
-    home: egui::Image<'static>,
-    ortho: egui::Image<'static>,
-    perspective: egui::Image<'static>,
-    eye: egui::Image<'static>,            // display settings
-    axes: [[egui::Image<'static>; 2]; 3], // [axis][plus as usize]
+    home: Image<'static>,
+    ortho: Image<'static>,
+    perspective: Image<'static>,
+    eye: Image<'static>,            // display settings
+    axes: [[Image<'static>; 2]; 3], // [axis][plus as usize]
 }
 
 impl Icons {
     fn new() -> Self {
-        // resvg renders currentColor black; white lets the button tint it.
-        fn load(name: &str, svg: &str) -> egui::Image<'static> {
-            egui::Image::from_bytes(
-                format!("bytes://{name}.svg"),
-                svg.replace("currentColor", "white").into_bytes(),
-            )
-        }
+        // The SVGs are drawn in white, so the button can tint them.
         macro_rules! icon {
             ($name:literal) => {
-                load($name, include_str!(concat!("../assets/", $name, ".svg")))
+                Image::from_bytes(
+                    concat!("bytes://", $name, ".svg"),
+                    include_bytes!(concat!("../assets/", $name, ".svg")).as_slice(),
+                )
             };
         }
         Icons {
@@ -388,9 +125,9 @@ fn animate(ui: &egui::Ui, id: egui::Id, value: bool) -> f32 {
 // The SVGs include their padding, so the button adds none.
 fn icon_button(
     ui: &mut egui::Ui,
-    icon: &egui::Image<'static>,
+    icon: &Image<'static>,
     selected: bool,
-    highlight: egui::Color32,
+    highlight: Color32,
     hover: &str,
 ) -> egui::Response {
     let id = ui.next_auto_id();
@@ -406,7 +143,7 @@ fn icon_button(
     let image = icon
         .clone()
         .fit_to_original_size(1.0)
-        .tint(text.lerp_to_gamma(egui::Color32::WHITE, t));
+        .tint(text.lerp_to_gamma(Color32::WHITE, t));
     let button = egui::Button::image(image)
         .image_tint_follows_text_color(false)
         .fill(visuals.weak_bg_fill.lerp_to_gamma(highlight, t))
@@ -437,9 +174,7 @@ impl eframe::App for App {
             }
         }
         let now = ui.input(|i| i.time);
-        if let Some(fps) = self.fps_counter.update(ui.input(|i| i.unstable_dt)) {
-            self.fps = Some(fps);
-        }
+        self.fps.update(ui.input(|i| i.unstable_dt));
         use egui::Key::*;
         let typing = ui.ctx().egui_wants_keyboard_input();
         let shortcut = ui.input(|i| [Num4, Num5].map(|k| !typing && i.key_pressed(k)));
@@ -492,22 +227,18 @@ impl eframe::App for App {
                 ..View::default()
             };
             let goal = self.camera.goal();
-            let ortho = self.camera.ortho;
-            self.camera.animate_to((goal + step).wrapped(), ortho, now);
+            let projection = self.camera.projection.goal;
+            self.camera
+                .animate_to((goal + step).wrapped(), projection, now);
         }
         if hold.contains(&true) {
             let (yaw, pitch) = dir(hold);
-            let rates = View {
+            let rate = View {
                 yaw: -yaw * ARROW_ORBIT_SPEED,
                 pitch: pitch * ARROW_ORBIT_SPEED,
                 ..View::default()
             };
-            let cam = &mut self.camera;
-            let a = (now - cam.last_frame.max(hold_start)).max(0.0) as f32;
-            cam.current = (cam.current + rates * a).wrapped();
-            cam.velocity = rates;
-            cam.last_input = now;
-            cam.motion = Motion::Held(Input::Keys);
+            self.camera.hold_keys(rate, hold_start, now);
             ui.ctx().request_repaint();
         } else {
             self.camera.release(Input::Keys, now);
@@ -529,25 +260,28 @@ impl eframe::App for App {
                     let fit = fit_log_dist(&self.model);
                     let active = self
                         .camera
-                        .heading_to(home_view(self.home_plus, fit), false);
+                        .heading_to(View::home(self.home_plus, fit), Projection::Perspective);
                     if icon_button(ui, &fixed().icons.home, active, HIGHLIGHT_GRAY, hover).clicked()
                         || shortcut[0]
                     {
                         if active {
                             self.home_plus = !self.home_plus;
                         }
-                        self.camera
-                            .animate_to(home_view(self.home_plus, fit), false, now);
+                        self.camera.animate_to(
+                            View::home(self.home_plus, fit),
+                            Projection::Perspective,
+                            now,
+                        );
                     }
 
-                    let (icon, hover) = if self.camera.ortho {
-                        (&fixed().icons.ortho, "Orthographic (5)")
-                    } else {
-                        (&fixed().icons.perspective, "Perspective (5)")
+                    let projection = &mut self.camera.projection.goal;
+                    let (icon, hover) = match projection {
+                        Projection::Orthographic => (&fixed().icons.ortho, "Orthographic (5)"),
+                        Projection::Perspective => (&fixed().icons.perspective, "Perspective (5)"),
                     };
                     if icon_button(ui, icon, false, HIGHLIGHT_GRAY, hover).clicked() || shortcut[1]
                     {
-                        self.camera.ortho = !self.camera.ortho;
+                        *projection = projection.toggled();
                     }
 
                     let settings = egui::Id::new("settings");
@@ -572,7 +306,7 @@ impl eframe::App for App {
                                 ui,
                                 &mut self.config,
                                 fixed().msaa_supported,
-                                self.fps,
+                                self.fps.latest,
                                 self.model.tri_count,
                             );
                         });
@@ -619,7 +353,7 @@ impl eframe::App for App {
                 view.dist(),
                 half_height(&view),
             );
-            let half_fov = (h / dist).atan() * (1.0 - self.camera.ortho_mix.clamp(0.0, 1.0));
+            let half_fov = (h / dist).atan() * (1.0 - self.camera.projection.mix.clamp(0.0, 1.0));
             let (eye_dist, proj) = if half_fov < 1e-3 {
                 let far = dist + self.model.radius * 10.0;
                 (
@@ -645,6 +379,7 @@ impl eframe::App for App {
             let light = rot * Vec3::new(0.3, 0.5, 1.0).normalize();
             // Order +X +Y +Z -X -Y -Z, unlike AXIS_COLORS.
             let lab = [29.0, 149.0, 269.0, 209.0, 329.0, 89.0].map(|hue| {
+                // TODO: Are we calculating colors on every frame? Can this be cached? I don't like hue to be defined in multiple places. Perhaps instead of a build script we create a cached function, which takes enum x y z, is_positive bool, lightnress, chrome and retuns the color?
                 let lab: Oklab =
                     Oklch::new(self.config.lightness, self.config.chroma, hue).into_color();
                 [lab.l, lab.a, lab.b, 0.0]
@@ -720,15 +455,17 @@ impl eframe::App for App {
             let key = axis_key.iter().position(|&k| k).map(|i| (i, true));
             if let Some((i, mut plus)) = clicked.or(key) {
                 let fit = fit_log_dist(&self.model);
-                if self.camera.heading_to(axis_view(i, plus, fit), true) {
+                let ortho = Projection::Orthographic;
+                if self.camera.heading_to(View::axis(i, plus, fit), ortho) {
                     plus = !plus;
                 }
-                self.camera.animate_to(axis_view(i, plus, fit), true, now);
+                self.camera.animate_to(View::axis(i, plus, fit), ortho, now);
                 ui.ctx().request_repaint();
             }
         }
     }
 
+    // Background color
     fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
         if visuals.dark_mode {
             [0.0, 0.0, 0.0, 1.0]
@@ -750,41 +487,6 @@ fn orbit(d: egui::Vec2) -> View {
     }
 }
 
-// Camera back direction: (sin yaw sin pitch, -cos yaw sin pitch, cos pitch).
-fn axis_view(i: usize, plus: bool, log_dist: f32) -> View {
-    use std::f32::consts::{FRAC_PI_2, PI};
-    let (yaw, pitch) = match (i, plus) {
-        (0, true) => (FRAC_PI_2, FRAC_PI_2),
-        (0, false) => (-FRAC_PI_2, FRAC_PI_2),
-        (1, true) => (PI, FRAC_PI_2),
-        (1, false) => (0.0, FRAC_PI_2),
-        (_, true) => (0.0, 0.0),
-        (_, false) => (PI, PI),
-    };
-    View {
-        yaw,
-        pitch,
-        pan: Vec2::ZERO,
-        log_dist,
-    }
-}
-
-// plus: positive axes towards the camera.
-fn home_view(plus: bool, log_dist: f32) -> View {
-    use std::f32::consts::FRAC_PI_4;
-    let (yaw, pitch) = if plus {
-        (3.0 * FRAC_PI_4, FRAC_PI_4)
-    } else {
-        (-FRAC_PI_4, 3.0 * FRAC_PI_4)
-    };
-    View {
-        yaw,
-        pitch,
-        pan: Vec2::ZERO,
-        log_dist,
-    }
-}
-
 impl App {
     fn new(cc: &eframe::CreationContext, mesh: Mesh, platform: Platform) -> Self {
         let model = mesh.model;
@@ -800,7 +502,7 @@ impl App {
             icons: Icons::new(),
             axis_colors: AXIS_COLORS.map(|c| {
                 let [r, g, b] = c.map(|v| (v * 255.0).round() as u8);
-                egui::Color32::from_rgb(r, g, b)
+                Color32::from_rgb(r, g, b)
             }),
             msaa_supported,
         };
@@ -809,14 +511,16 @@ impl App {
         }
         App {
             model,
-            camera: Camera::new(home_view(true, fit_log_dist(&model)), false),
+            camera: Camera::new(
+                View::home(true, fit_log_dist(&model)),
+                Projection::Perspective,
+            ),
             home_plus: true,
             config: Configuration {
                 msaa: msaa_supported,
                 ..Default::default()
             },
-            fps_counter: Fps::default(),
-            fps: None,
+            fps: Fps::default(),
             arrow_start: [None; 4],
             gestures: Gestures::new(cc),
         }
