@@ -3,7 +3,7 @@
 
 struct Scene {
     mvp: mat4x4<f32>,
-    lab: array<vec4<f32>, 6>, // direction colors in Oklab (xyz), order +X +Y +Z -X -Y -Z
+    lab: array<vec4<f32>, 6>, // direction colors in Oklab (xyz), order +X -X +Y -Y +Z -Z
     light: vec3<f32>,
     shadow: f32,
     viewport: vec2<f32>,
@@ -130,9 +130,9 @@ fn fs_scene(in: VOut $SI_ARG) -> FOut {
     }
     let n = normalize(in.n);
     let w = n * n;
-    var lab = w.x * select(u.lab[3].xyz, u.lab[0].xyz, n.x > 0.0)
-            + w.y * select(u.lab[4].xyz, u.lab[1].xyz, n.y > 0.0)
-            + w.z * select(u.lab[5].xyz, u.lab[2].xyz, n.z > 0.0);
+    var lab = w.x * select(u.lab[1].xyz, u.lab[0].xyz, n.x > 0.0)
+            + w.y * select(u.lab[3].xyz, u.lab[2].xyz, n.y > 0.0)
+            + w.z * select(u.lab[5].xyz, u.lab[4].xyz, n.z > 0.0);
     lab *= mix(1.0, abs(dot(n, u.light)), u.shadow);
     let lms = mat3x3(1.0, 1.0, 1.0, 0.3963377774, -0.1055613458, -0.0894841775, 0.2158037573, -0.0638541728, -1.2914855480) * lab;
     var rgb = mat3x3(4.0767416621, -1.2684380046, -0.0041960863, -3.3077115913, 2.6097574011, -0.7034186147, 0.2309699292, -0.3413193965, 1.7076147010) * (lms * lms * lms);

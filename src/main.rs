@@ -1,4 +1,5 @@
 mod camera;
+mod colors;
 mod gestures;
 mod gizmo;
 mod mesh;
@@ -10,6 +11,7 @@ mod settings;
 mod web;
 
 use camera::{Camera, Input, Projection, View};
+use colors::{Direction, axis_color, color};
 use eframe::{
     egui::{self, Color32, Image},
     egui_wgpu,
@@ -19,10 +21,10 @@ use glam::{
     Vec2, Vec3,
     camera::rh::{proj::directx, view::look_at_mat4},
 };
-use mesh::{AXIS_COLORS, Mesh, Model};
+use mesh::{Mesh, Model};
 #[cfg(not(target_arch = "wasm32"))]
 use native::{Platform, report};
-use palette::{IntoColor, Oklab, Oklch};
+use palette::{Oklab, Srgb};
 use render::Renderer;
 use settings::Configuration;
 use std::sync::OnceLock;
@@ -377,11 +379,8 @@ impl eframe::App for App {
             let view = look_at_mat4(target + rot * Vec3::Z * eye_dist, target, rot * Vec3::Y);
             let mvp = proj * view;
             let light = rot * Vec3::new(0.3, 0.5, 1.0).normalize();
-            // Order +X +Y +Z -X -Y -Z, unlike AXIS_COLORS.
-            let lab = [29.0, 149.0, 269.0, 209.0, 329.0, 89.0].map(|hue| {
-                // TODO: Are we calculating colors on every frame? Can this be cached? I don't like hue to be defined in multiple places. Perhaps instead of a build script we create a cached function, which takes enum x y z, is_positive bool, lightnress, chrome and retuns the color?
-                let lab: Oklab =
-                    Oklch::new(self.config.lightness, self.config.chroma, hue).into_color();
+            let lab = Direction::ALL.map(|direction| {
+                let lab: Oklab = color(direction, self.config.lightness, self.config.chroma);
                 [lab.l, lab.a, lab.b, 0.0]
             });
             let forward = rot * Vec3::Z;
@@ -500,9 +499,9 @@ impl App {
         let fixed = Fixed {
             platform,
             icons: Icons::new(),
-            axis_colors: AXIS_COLORS.map(|c| {
-                let [r, g, b] = c.map(|v| (v * 255.0).round() as u8);
-                Color32::from_rgb(r, g, b)
+            axis_colors: Direction::ALL.map(|direction| {
+                let c: Srgb<u8> = axis_color::<Srgb>(direction).into_format();
+                Color32::from_rgb(c.red, c.green, c.blue)
             }),
             msaa_supported,
         };

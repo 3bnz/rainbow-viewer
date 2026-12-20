@@ -13,6 +13,22 @@ pub struct Direction {
     pub positive: bool,
 }
 
+impl Direction {
+    pub const ALL: [Direction; 6] = {
+        const fn d(axis: Axis, positive: bool) -> Direction {
+            Direction { axis, positive }
+        }
+        [
+            d(Axis::X, true),
+            d(Axis::X, false),
+            d(Axis::Y, true),
+            d(Axis::Y, false),
+            d(Axis::Z, true),
+            d(Axis::Z, false),
+        ]
+    };
+}
+
 pub fn color<C>(direction: Direction, lightness: f32, chroma: f32) -> C
 where
     Oklch: IntoColor<C>,

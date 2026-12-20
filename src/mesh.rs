@@ -1,4 +1,6 @@
+use crate::colors::{Direction, axis_color};
 use glam::Vec3;
+use palette::Srgb;
 use std::io::Read;
 
 // data: position and normal per vertex; axes: both ends and the color per half-axis.
@@ -69,14 +71,17 @@ impl TryFrom<&[u8]> for Mesh {
             (lo.min(Vec3::ZERO) + hi.max(Vec3::ZERO)) / 2.0,
             (hi.max(Vec3::ZERO) - lo.min(Vec3::ZERO)).length() / 2.0,
         );
-        let axes = (0..6)
-            .flat_map(|j| {
-                let sign = if j % 2 == 0 { 1.0 } else { -1.0 };
+        let axes = Direction::ALL
+            .into_iter()
+            .enumerate()
+            .flat_map(|(j, direction)| {
+                let sign = if direction.positive { 1.0 } else { -1.0 };
                 let end = Vec3::AXES[j / 2] * radius * 3.0 * sign;
+                let color: Srgb = axis_color(direction);
                 [Vec3::ZERO, end]
                     .into_iter()
                     .flat_map(|p| p.to_array())
-                    .chain(AXIS_COLORS[j])
+                    .chain([color.red, color.green, color.blue])
             })
             .collect();
         Ok(Mesh {
@@ -91,6 +96,3 @@ impl TryFrom<&[u8]> for Mesh {
         })
     }
 }
-
-// Gamma-encoded sRGB, order +X -X +Y -Y +Z -Z; computed by build.rs.
-include!(concat!(env!("OUT_DIR"), "/axis_colors.rs"));
